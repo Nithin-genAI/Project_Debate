@@ -13,6 +13,7 @@ __pycache__/
 # Downloaded repositories, SQLite data, and generated reports
 data/
 reports/
+tests/
 
 # Test, type-checker, and linter caches
 .pytest_cache/

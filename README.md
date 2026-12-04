@@ -24,10 +24,13 @@ Citation checking is deliberately narrower than proving a claim is true: it esta
    - Accepts `owner/repo` or a GitHub repository URL.
    - Downloads the `main` branch archive, falling back to `master`, using the system `curl` executable.
    - Checks archive member paths before extraction and filters common generated, vendor, lock, and non-source files.
-   - Applies configured source-file size and count limits.
+   - Normalizes Jupyter notebooks by removing outputs and execution counts before size checks, extracting Markdown headings, and commenting out IPython magics.
+   - Routes oversized source through AST-only skeletonization instead of silently dropping it; empty, binary, minified, and invalid notebook files are counted as skipped.
+   - Collects test, dependency, and infrastructure signals from repository manifests and configuration files.
 2. **Parse and persist — `src/parser.py`, `src/db.py`**
-   - Uses Tree-sitter where a parser is available; Python files can use the standard-library AST fallback, and other unsupported languages use a regex fallback.
-   - Records source-file metrics and symbols in SQLite for later ranking, evidence lookup, and citation checks.
+   - Uses Tree-sitter where a parser is available; Python and normalized notebooks use the standard-library AST, and unsupported languages use a regex fallback.
+   - Records imports, signatures, approximate complexity, notebook headings and ML/data-library calls, plus lightweight internal import in-degree in SQLite.
+   - Keeps oversized-file paths, LOC, imports, top-level signatures, and complexity while omitting function bodies from LLM prompts.
 3. **Summarize — `src/summarizer.py`**
    - Selects high-priority files using entrypoint hints, import-based centrality, complexity, and file size.
    - Summarizes selected files in batches, then creates a repository-level rollup using source summaries and available README/config excerpts.
@@ -36,6 +39,8 @@ Citation checking is deliberately narrower than proving a claim is true: it esta
    - Supplies both repository dossiers and indexed evidence catalogs to a LangGraph workflow.
    - Runs Agent A and Agent B in sequence for each round, using progressively different debate topics (the fourth and later rounds use the closing topic).
    - Verifies cited paths and symbols against the parsed evidence index, then sends the transcript and citation results to the judge.
+   - Tracks symbols cited by each debater and prompts later rounds to introduce fresh evidence rather than repeat earlier arguments.
+   - Recomputes totals and winners from numeric judge scores in Python, marking equal scores as ties.
 5. **Save and report — `src/db.py`, `src/report.py`**
    - Saves the verdict, telemetry, and turns for the run in SQLite.
    - Writes a PDF with the verdict, repository profiles, scores, transcript, citations, and caveats.
@@ -156,7 +161,8 @@ Settings are loaded from `.env` (or the process environment). Paths are relative
 | `NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | OpenAI-compatible NVIDIA NIM endpoint. |
 | `MODEL_ID` | `nvidia/nemotron-3.5-lightning-30b-a3b` | Model used for summaries, debate turns, and judging. |
 | `RATE_LIMIT_RPM` | `35` | Minimum-call pacing based on the configured requests-per-minute limit. |
-| `MAX_FILE_BYTES` | `100000` | Maximum source-file size considered by the parser. |
+| `NIM_MAX_TOKENS` | `8192` | Response token budget; reasoning calls reserve room for reasoning and answer content. |
+| `MAX_FILE_BYTES` | `100000` | Size threshold above which source bodies are replaced with AST-only skeleton evidence. |
 | `MAX_FILES_PER_REPO` | `200` | Maximum number of source files selected for parsing. |
 | `TOP_K_SUMMARIZE` | `18` | Ranked source files to summarize per repository. |
 | `SUMMARY_BATCH_SIZE` | `3` | Files included in each file-summary call. |

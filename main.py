@@ -51,6 +51,7 @@ def main() -> int:
         base_url=cfg.nvidia_base_url,
         model_id=cfg.model_id,
         rate_limit_rpm=cfg.rate_limit_rpm,
+        max_tokens=cfg.nim_max_tokens,
         dry_run=args.dry_run,
     )
     summarizer = RepoSummarizer(db, llm, top_k=top_k, batch_size=cfg.summary_batch_size)
@@ -64,15 +65,24 @@ def main() -> int:
         ))
 
         repo_ids: list[str] = []
+        file_telemetry = {"skeletonized": 0, "skipped": 0}
         for label, ref in [("Repo A", args.repo_a), ("Repo B", args.repo_b)]:
             console.rule(f"[bold blue]Phase 1–2: Ingest & Lightweight AST — {label}")
             ing = ingestor.ingest(ref, refresh=args.refresh)
+            file_telemetry["skeletonized"] += len(ing.skeletonized_paths)
+            file_telemetry["skipped"] += ing.skipped_count
             cached = db.get_repo(ing.repo_id)
 
             if args.refresh or not cached:
                 if args.refresh and cached:
                     db.clear_repo(ing.repo_id)
-                file_recs, symbols, lang_loc = parser.parse_repo(ing.selected_files)
+                file_recs, symbols, lang_loc, parse_telemetry = parser.parse_repo(
+                    ing.selected_files,
+                    source_texts=ing.normalized_sources,
+                    markdown_headers=ing.markdown_headers,
+                    skeletonized_paths=ing.skeletonized_paths,
+                )
+                file_telemetry["skipped"] += parse_telemetry["skipped"]
                 total_loc = sum(f["loc"] for f in file_recs)
                 db.upsert_repo(
                     repo_id=ing.repo_id,
@@ -91,6 +101,10 @@ def main() -> int:
                     f"[green]OK[/green] {ing.repo_id} ({ing.branch}): parsed [bold]{len(file_recs)}[/bold] files, "
                     f"[bold]{len(symbols)}[/bold] AST symbols, [bold]{total_loc:,}[/bold] LOC"
                 )
+                console.print(
+                    f"  [dim]File telemetry: {parse_telemetry['skeletonized']} skeletonized, "
+                    f"{parse_telemetry['skipped']} skipped during parsing[/dim]"
+                )
             else:
                 console.print(f"[yellow]CACHE[/yellow] Using cached AST for {ing.repo_id} ({cached['analyzed_files']} files)")
 
@@ -100,6 +114,9 @@ def main() -> int:
                 ing.meta_files,
                 refresh=args.refresh,
                 on_status=lambda msg: console.print(f"  [dim]{msg}[/dim]"),
+                source_texts=ing.normalized_sources,
+                production_signals=ing.production_signals,
+                markdown_headers=ing.markdown_headers,
             )
             repo_ids.append(ing.repo_id)
 
@@ -154,12 +171,15 @@ def main() -> int:
             "round_num": 1,
             "max_rounds": rounds,
             "turns": [],
+            "cited_symbols": {"A": [], "B": []},
             "verdict": {},
         })
 
         verdict = final_state["verdict"]
         turns = final_state["turns"]
         tel = llm.telemetry()
+        tel["files_skeletonized"] = file_telemetry["skeletonized"]
+        tel["files_skipped"] = file_telemetry["skipped"]
 
         db.save_debate_run(
             run_id=run_id,
@@ -190,6 +210,10 @@ def main() -> int:
         console.print(tbl)
         console.print(f"[bold green]Overall Winner:[/bold green] {verdict.get('winner_overall')}  |  "
                       f"[dim]API Calls: {tel['total_calls']}, Tokens: {tel['prompt_tokens'] + tel['completion_tokens']:,}[/dim]")
+        console.print(
+            f"[dim]File analysis telemetry: {file_telemetry['skeletonized']} skeletonized, "
+            f"{file_telemetry['skipped']} skipped[/dim]"
+        )
 
         slug_a = repo_a_id.replace("/", "_")
         slug_b = repo_b_id.replace("/", "_")
