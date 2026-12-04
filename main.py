@@ -196,10 +196,17 @@ def main() -> int:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
         pdf_path = args.output or (cfg.output_dir / f"debate_{slug_a}_vs_{slug_b}_{stamp}.pdf")
 
+        repo_a = db.get_repo(repo_a_id)
+        repo_b = db.get_repo(repo_b_id)
+        if repo_a is None:
+            raise RuntimeError(f"Repository {repo_a_id} was not found in the local database.")
+        if repo_b is None:
+            raise RuntimeError(f"Repository {repo_b_id} was not found in the local database.")
+
         generate_pdf_report(
             output_path=pdf_path,
-            repo_a=db.get_repo(repo_a_id),
-            repo_b=db.get_repo(repo_b_id),
+            repo_a=repo_a,
+            repo_b=repo_b,
             turns=turns,
             verdict=verdict,
             telemetry=tel,

@@ -15,6 +15,7 @@ from reportlab.platypus import (
     Table,
     TableStyle,
     HRFlowable,
+    PageBreak,
 )
 
 NAVY = colors.HexColor("#1B2A4A")
@@ -28,6 +29,13 @@ WARN_BG = colors.HexColor("#FEF3C7")
 
 def _esc(val: Any) -> str:
     return escape(str(val or "")).replace("\n", "<br/>")
+
+
+def _clip(val: Any, limit: int) -> str:
+    text = " ".join(str(val or "").split())
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return _esc(text)
 
 
 def _winner_label(key: str, repo_a_id: str, repo_b_id: str) -> str:
@@ -132,44 +140,122 @@ def generate_pdf_report(
     story.append(score_table)
     story.append(Spacer(1, 6))
 
-    story.append(Paragraph("1. Repository Technical & Real-World Profiles", h1_s))
-    for label, r in [("Repo A", repo_a), ("Repo B", repo_b)]:
-        ru = r.get("rollup") or {}
-        langs = ", ".join(f"{k}: {v} LOC" for k, v in sorted(r["languages"].items(), key=lambda x: -x[1])[:5])
-        story.append(Paragraph(f"{label}: {_esc(r['repo_id'])} (branch: {_esc(r['branch'])})", h2_s))
+    story.append(Paragraph("Executive Summary", h1_s))
+    story.append(Paragraph(_clip(verdict.get("verdict_rationale", ""), 650), body_s))
+
+    profile_rows: list[list[Any]] = [["Comparison", repo_a["repo_id"], repo_b["repo_id"]]]
+    for label, key in [
+        ("Use case", "real_world_usecase"),
+        ("Architecture", "architecture_overview"),
+    ]:
+        cells: list[Any] = [label]
+        for repo in [repo_a, repo_b]:
+            rollup = repo.get("rollup") or {}
+            value = rollup.get(key) or rollup.get("core_purpose", "")
+            cells.append(Paragraph(_clip(value, 190), meta_s))
+        profile_rows.append(cells)
+
+    profile_rows.append([
+        "Coverage",
+        f"{repo_a['analyzed_files']}/{repo_a['total_files_found']} files | "
+        f"{repo_a['total_loc']:,} LOC | {repo_a['branch']}",
+        f"{repo_b['analyzed_files']}/{repo_b['total_files_found']} files | "
+        f"{repo_b['total_loc']:,} LOC | {repo_b['branch']}",
+    ])
+
+    profile_table = Table(profile_rows, colWidths=[28 * mm, 76 * mm, 76 * mm])
+    profile_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), SLATE),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
+        ("INNERGRID", (0, 0), (-1, -1), 0.3, BORDER),
+        ("BACKGROUND", (0, 1), (-1, -1), LIGHT_BG),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(profile_table)
+
+    valid_citations = {citation for turn in turns for citation in turn.get("cited_valid", [])}
+    decisive = [
+        item for item in (verdict.get("decisive_evidence") or [])
+        if item.get("citation") in valid_citations
+    ][:3]
+    story.append(Paragraph("Evidence highlights", h2_s))
+    if decisive:
+        for item in decisive:
+            repo_label = _winner_label(item.get("repo", ""), repo_a["repo_id"], repo_b["repo_id"])
+            story.append(Paragraph(
+                f"<b>{_esc(repo_label)} — {_clip(item.get('citation', ''), 100)}</b>: "
+                f"{_clip(item.get('why_it_mattered', ''), 180)}",
+                meta_s,
+            ))
+    else:
+        story.append(Paragraph("No judge-selected citation also appeared as verified in the debate.", meta_s))
+
+    story.append(Paragraph(
+        "<b>Scope:</b> Static source analysis and model-assisted review; code is not executed and "
+        "scores are not runtime benchmarks.",
+        meta_s,
+    ))
+    story.append(Paragraph(
+        f"<b>Model usage:</b> {telemetry.get('total_calls', 0)} calls | "
+        f"{telemetry.get('prompt_tokens', 0) + telemetry.get('completion_tokens', 0):,} tokens | "
+        f"{len(valid_citations)} unique verified citations",
+        meta_s,
+    ))
+
+    story.append(PageBreak())
+    story.append(Paragraph("Appendix — Full Debate Record", h1_s))
+
+    story.append(Paragraph("Repository Profiles", h2_s))
+    for label, repo in [("Repo A", repo_a), ("Repo B", repo_b)]:
+        rollup = repo.get("rollup") or {}
+        languages = ", ".join(
+            f"{name}: {loc} LOC"
+            for name, loc in sorted(repo["languages"].items(), key=lambda item: -item[1])[:5]
+        )
+        story.append(Paragraph(f"{label}: {_esc(repo['repo_id'])} ({_esc(repo['branch'])})", h2_s))
         story.append(Paragraph(
-            f"<b>AST Footprint:</b> {r['analyzed_files']} analyzed / {r['total_files_found']} total source files | "
-            f"{r['total_loc']:,} LOC | Languages: {_esc(langs)}",
+            f"{repo['analyzed_files']} / {repo['total_files_found']} source files | "
+            f"{repo['total_loc']:,} LOC | {_esc(languages)}",
             meta_s,
         ))
-        story.append(Paragraph(f"<b>Real-World Usecase:</b> {_esc(ru.get('real_world_usecase', ru.get('core_purpose', '')))}", body_s))
-        story.append(Paragraph(f"<b>Architecture:</b> {_esc(ru.get('architecture_overview', ''))}", body_s))
-        if ru.get("notable_strengths"):
-            story.append(Paragraph("<b>Key Strengths:</b> " + "; ".join(_esc(x) for x in ru["notable_strengths"][:4]), body_s))
-        if ru.get("technical_gaps_or_risks"):
-            story.append(Paragraph("<b>Observed Risks / Gaps:</b> " + "; ".join(_esc(x) for x in ru["technical_gaps_or_risks"][:4]), body_s))
+        for title, key in [
+            ("Use case", "real_world_usecase"),
+            ("Architecture", "architecture_overview"),
+        ]:
+            content = rollup.get(key) or rollup.get("core_purpose", "")
+            if content:
+                story.append(Paragraph(f"<b>{title}:</b> {_esc(content)}", body_s))
+        for title, key in [
+            ("Strengths", "notable_strengths"),
+            ("Risks", "technical_gaps_or_risks"),
+        ]:
+            details = rollup.get(key) or []
+            if details:
+                story.append(Paragraph(f"<b>{title}:</b> " + "; ".join(_esc(value) for value in details[:4]), body_s))
 
-    story.append(Paragraph("2. Neutral Judge Verdict", h1_s))
-    story.append(Paragraph(_esc(verdict.get("verdict_rationale", "")), body_s))
-
+    story.append(Paragraph("Judge Details", h2_s))
+    if verdict.get("verdict_rationale"):
+        story.append(Paragraph(_esc(verdict["verdict_rationale"]), body_s))
     concessions = verdict.get("key_concessions_accepted") or []
     if concessions:
-        story.append(Paragraph("Factual Concessions Accepted by Both Sides", h2_s))
-        for c in concessions:
-            story.append(Paragraph(f"• {_esc(c)}", body_s))
-
-    decisive = verdict.get("decisive_evidence") or []
-    if decisive:
-        story.append(Paragraph("Decisive Cited Evidence", h2_s))
-        rows = [["Repo", "Verified Citation", "Impact on Verdict"]]
-        for d in decisive[:8]:
+        story.append(Paragraph(
+            "<b>Accepted concessions:</b> " + "; ".join(_esc(value) for value in concessions),
+            body_s,
+        ))
+    all_decisive = verdict.get("decisive_evidence") or []
+    if all_decisive:
+        rows: list[list[Any]] = [["Repo", "Citation", "Why it mattered"]]
+        for item in all_decisive[:8]:
             rows.append([
-                _esc(_winner_label(d.get("repo", ""), repo_a["repo_id"], repo_b["repo_id"])),
-                Paragraph(f"<font face='Courier' size='8'>{_esc(d.get('citation', ''))}</font>", body_s),
-                Paragraph(_esc(d.get("why_it_mattered", "")), body_s),
+                _esc(_winner_label(item.get("repo", ""), repo_a["repo_id"], repo_b["repo_id"])),
+                Paragraph(f"<font face='Courier' size='8'>{_esc(item.get('citation', ''))}</font>", meta_s),
+                Paragraph(_esc(item.get("why_it_mattered", "")), meta_s),
             ])
-        ev_tbl = Table(rows, colWidths=[38 * mm, 52 * mm, 87 * mm])
-        ev_tbl.setStyle(TableStyle([
+        evidence_table = Table(rows, colWidths=[38 * mm, 52 * mm, 87 * mm], repeatRows=1)
+        evidence_table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), SLATE),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
@@ -179,9 +265,9 @@ def generate_pdf_report(
             ("INNERGRID", (0, 0), (-1, -1), 0.3, BORDER),
             ("PADDING", (0, 0), (-1, -1), 4),
         ]))
-        story.append(ev_tbl)
+        story.append(evidence_table)
 
-    story.append(Paragraph("3. Evidence-Checked Debate Transcript", h1_s))
+    story.append(Paragraph("Full Debate Transcript & Citation Checks", h2_s))
     total_valid = 0
     total_invalid = 0
     for t in turns:
@@ -193,13 +279,13 @@ def generate_pdf_report(
             f"Round {t['round_num']} — {_esc(t['speaker'])} | Topic: {_esc(t['topic'])}",
             h2_s,
         ))
-        badge = f"Verified citations ({len(vc)}): {', '.join(vc[:8]) or 'none'}"
+        badge = f"Verified citations ({len(vc)}): {', '.join(vc) or 'none'}"
         if ic:
-            badge += f"  |  UNVERIFIED ({len(ic)}): {', '.join(ic[:5])}"
+            badge += f"  |  UNVERIFIED ({len(ic)}): {', '.join(ic)}"
         story.append(Paragraph(f"<font color='#0F766E'>{_esc(badge)}</font>", meta_s))
         story.append(Paragraph(_esc(t["content"]), body_s))
 
-    story.append(Paragraph("4. Model Telemetry & Honest Limitations", h1_s))
+    story.append(Paragraph("Telemetry & Limitations", h2_s))
     story.append(Paragraph(
         f"<b>Nemotron Telemetry:</b> Calls={telemetry.get('total_calls', 0)} | "
         f"Prompt tokens={telemetry.get('prompt_tokens', 0):,} | "
@@ -221,13 +307,14 @@ def generate_pdf_report(
         if item and item not in seen_lim:
             seen_lim.add(item)
             lim_lines.append(f"• {_esc(item)}")
-    lim_box = Table([[Paragraph("<br/>".join(lim_lines), body_s)]], colWidths=[177 * mm])
-    lim_box.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), WARN_BG),
-        ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
-        ("PADDING", (0, 0), (-1, -1), 7),
-    ]))
-    story.append(lim_box)
+    if lim_lines:
+        lim_box = Table([[Paragraph("<br/>".join(lim_lines), body_s)]], colWidths=[177 * mm])
+        lim_box.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), WARN_BG),
+            ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
+            ("PADDING", (0, 0), (-1, -1), 7),
+        ]))
+        story.append(lim_box)
 
     def _footer(canvas: Any, doc_obj: Any) -> None:
         canvas.saveState()

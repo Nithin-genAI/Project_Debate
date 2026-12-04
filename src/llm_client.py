@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import json
 import re
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 try:
     from openai import OpenAI, RateLimitError, APIStatusError
@@ -11,6 +11,10 @@ except ImportError:  # allows offline helpers & dry-run without openai installed
     OpenAI = None  # type: ignore
     RateLimitError = Exception  # type: ignore
     APIStatusError = Exception  # type: ignore
+
+if TYPE_CHECKING:
+    from openai import OpenAI as OpenAIClient
+    from openai.types.chat import ChatCompletionMessageParam
 
 
 @dataclass
@@ -50,6 +54,7 @@ class NemotronClient:
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.latencies: list[float] = []
+        self.client: OpenAIClient | None
 
         if dry_run:
             self.client = None
@@ -80,7 +85,6 @@ class NemotronClient:
         if self.dry_run:
             return self._mock_response(system, user, on_token=on_token)
 
-        assert self.client is not None
         max_tokens = (reasoning_budget + output_tokens) if enable_thinking else output_tokens
         extra_body: dict[str, Any] = {
             "chat_template_kwargs": {
@@ -91,7 +95,7 @@ class NemotronClient:
         if enable_thinking:
             extra_body["reasoning_budget"] = reasoning_budget
 
-        messages = [
+        messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
@@ -111,7 +115,8 @@ class NemotronClient:
                 self.latencies.append(res.latency_s)
                 return res
             except RateLimitError as exc:
-                retry_after = float(getattr(exc.response, "headers", {}).get("Retry-After", 0) or 0)
+                headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+                retry_after = float(headers.get("Retry-After", 0) or 0)
                 wait = max(retry_after, 2.0 * (2 ** attempt))
                 time.sleep(min(wait, 45.0))
             except APIStatusError as exc:
@@ -124,12 +129,12 @@ class NemotronClient:
 
     def _sync_call(
         self,
-        messages: list[dict[str, str]],
+        messages: list[ChatCompletionMessageParam],
         max_tokens: int,
         temperature: float,
         extra_body: dict[str, Any],
     ) -> LLMResult:
-        resp = self.client.chat.completions.create(
+        resp = self._get_client().chat.completions.create(
             model=self.model_id,
             messages=messages,
             max_tokens=max_tokens,
@@ -153,14 +158,14 @@ class NemotronClient:
 
     def _stream_call(
         self,
-        messages: list[dict[str, str]],
+        messages: list[ChatCompletionMessageParam],
         max_tokens: int,
         temperature: float,
         extra_body: dict[str, Any],
         on_token: Callable[[str], None] | None,
         on_thought: Callable[[str], None] | None,
     ) -> LLMResult:
-        stream_resp = self.client.chat.completions.create(
+        stream_resp = self._get_client().chat.completions.create(
             model=self.model_id,
             messages=messages,
             max_tokens=max_tokens,
@@ -205,6 +210,11 @@ class NemotronClient:
             completion_tokens=c_tok,
             latency_s=0.0,
         )
+
+    def _get_client(self) -> OpenAIClient:
+        if self.client is None:
+            raise RuntimeError("The OpenAI client is unavailable; live API calls cannot be made.")
+        return self.client
 
     def telemetry(self) -> dict[str, Any]:
         avg_lat = round(sum(self.latencies) / len(self.latencies), 2) if self.latencies else 0.0
