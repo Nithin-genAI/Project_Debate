@@ -1,6 +1,7 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -28,7 +29,13 @@ WARN_BG = colors.HexColor("#FEF3C7")
 
 
 def _esc(val: Any) -> str:
-    return escape(str(val or "")).replace("\n", "<br/>")
+    text = str(val or "")
+    text = re.sub(r"(?<!\\)\$+(.*?)(?<!\\)\$+", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"\\\(|\\\)|\\\[|\\\]", "", text)
+    text = text.replace("`", "")
+    text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"\1", text, flags=re.DOTALL)
+    return escape(text).replace("\n", "<br/>")
 
 
 def _clip(val: Any, limit: int) -> str:
@@ -43,7 +50,7 @@ def _winner_label(key: str, repo_a_id: str, repo_b_id: str) -> str:
         return repo_a_id
     if key == "repo_b":
         return repo_b_id
-    return "Tie / Too Close to Call"
+    return "TIE"
 
 
 def generate_pdf_report(
@@ -61,7 +68,24 @@ def generate_pdf_report(
     h1_s = ParagraphStyle("H1Custom", parent=styles["Heading1"], textColor=NAVY, fontSize=13, leading=16, spaceBefore=12, spaceAfter=5)
     h2_s = ParagraphStyle("H2Custom", parent=styles["Heading2"], textColor=ACCENT, fontSize=10.5, leading=13, spaceBefore=8, spaceAfter=3)
     body_s = ParagraphStyle("BodyCustom", parent=styles["BodyText"], textColor=SLATE, fontSize=9.2, leading=13, spaceAfter=5)
-    meta_s = ParagraphStyle("MetaCustom", parent=styles["BodyText"], textColor=MUTED, fontSize=8.2, leading=11, spaceAfter=4)
+    meta_s = ParagraphStyle(
+        "MetaCustom",
+        parent=styles["BodyText"],
+        textColor=MUTED,
+        fontSize=8.2,
+        leading=11,
+        spaceAfter=4,
+        splitLongWords=1,
+    )
+    citation_s = ParagraphStyle(
+        "CitationCustom",
+        parent=meta_s,
+        fontName="Courier",
+        fontSize=7.5,
+        leading=9,
+        splitLongWords=1,
+        wordWrap="CJK",
+    )
 
     doc = SimpleDocTemplate(
         str(output_path),
@@ -114,16 +138,42 @@ def generate_pdf_report(
     scores = verdict.get("scores", {})
     sa = scores.get("repo_a", {})
     sb = scores.get("repo_b", {})
+    category_winners = verdict.get("category_winners") or {}
     score_table = Table(
         [
-            ["Criterion (1–10)", repo_a["repo_id"], repo_b["repo_id"]],
-            ["Real-World Usecase & Impact", sa.get("usecase_impact", "-"), sb.get("usecase_impact", "-")],
-            ["Technical Implementation", sa.get("technical_implementation", "-"), sb.get("technical_implementation", "-")],
-            ["Code Quality & Maintainability", sa.get("code_quality", "-"), sb.get("code_quality", "-")],
-            ["Evidence & Citation Rigor", sa.get("evidence_rigor", "-"), sb.get("evidence_rigor", "-")],
-            ["TOTAL (out of 40)", sa.get("total", "-"), sb.get("total", "-")],
+            ["Criterion", repo_a["repo_id"], repo_b["repo_id"], "Winner"],
+            [
+                "Real-World Usecase & Impact",
+                sa.get("usecase_impact", "-"),
+                sb.get("usecase_impact", "-"),
+                Paragraph(_esc(_winner_label(category_winners.get("usecase_impact", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
+            ],
+            [
+                "Technical Implementation",
+                sa.get("technical_implementation", "-"),
+                sb.get("technical_implementation", "-"),
+                Paragraph(_esc(_winner_label(category_winners.get("technical_implementation", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
+            ],
+            [
+                "Code Quality & Maintainability",
+                sa.get("code_quality", "-"),
+                sb.get("code_quality", "-"),
+                Paragraph(_esc(_winner_label(category_winners.get("code_quality", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
+            ],
+            [
+                "Evidence & Citation Rigor",
+                sa.get("evidence_rigor", "-"),
+                sb.get("evidence_rigor", "-"),
+                Paragraph(_esc(_winner_label(category_winners.get("evidence_rigor", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
+            ],
+            [
+                "TOTAL (out of 40)",
+                sa.get("total", "-"),
+                sb.get("total", "-"),
+                Paragraph(_esc(winner_overall), meta_s),
+            ],
         ],
-        colWidths=[75 * mm, 51 * mm, 51 * mm],
+        colWidths=[59 * mm, 32 * mm, 32 * mm, 48 * mm],
     )
     score_table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), SLATE),
@@ -251,7 +301,7 @@ def generate_pdf_report(
         for item in all_decisive[:8]:
             rows.append([
                 _esc(_winner_label(item.get("repo", ""), repo_a["repo_id"], repo_b["repo_id"])),
-                Paragraph(f"<font face='Courier' size='8'>{_esc(item.get('citation', ''))}</font>", meta_s),
+                Paragraph(_esc(item.get("citation", "")), citation_s),
                 Paragraph(_esc(item.get("why_it_mattered", "")), meta_s),
             ])
         evidence_table = Table(rows, colWidths=[38 * mm, 52 * mm, 87 * mm], repeatRows=1)
@@ -287,16 +337,19 @@ def generate_pdf_report(
 
     story.append(Paragraph("Telemetry & Limitations", h2_s))
     story.append(Paragraph(
-        f"<b>Nemotron Telemetry:</b> Calls={telemetry.get('total_calls', 0)} | "
+        f"<b>Model:</b> {_esc(telemetry.get('model_id') or 'configured model')} | "
+        f"<b>Calls:</b> {telemetry.get('total_calls', 0)} | "
         f"Prompt tokens={telemetry.get('prompt_tokens', 0):,} | "
         f"Completion tokens={telemetry.get('completion_tokens', 0):,} | "
         f"Avg latency={telemetry.get('avg_latency_s', 0)}s | "
+        f"Skeletonized files={telemetry.get('files_skeletonized', 0)} | "
+        f"Skipped files={telemetry.get('files_skipped', 0)} | "
         f"Citation accuracy={total_valid}/{max(total_valid + total_invalid, 1)}",
         body_s,
     ))
 
     limitations = [
-        "This verdict is an informed first-pass static analysis generated by a 30B-A3B MoE model over AST summaries — not runtime benchmark truth.",
+        f"This is an informed first-pass static analysis generated by {_esc(telemetry.get('model_id') or 'the configured model')} over AST summaries — not runtime benchmark truth.",
         *repo_a.get("caveats", []),
         *repo_b.get("caveats", []),
         *(verdict.get("caveats") or []),
@@ -307,6 +360,8 @@ def generate_pdf_report(
         if item and item not in seen_lim:
             seen_lim.add(item)
             lim_lines.append(f"• {_esc(item)}")
+        if len(lim_lines) >= 5:
+            break
     if lim_lines:
         lim_box = Table([[Paragraph("<br/>".join(lim_lines), body_s)]], colWidths=[177 * mm])
         lim_box.setStyle(TableStyle([

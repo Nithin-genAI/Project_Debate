@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS files (
     imports_json TEXT NOT NULL,
     summary_json TEXT,
     content_hash TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     UNIQUE(repo_id, rel_path)
 );
 
@@ -88,6 +89,13 @@ class LocalDB:
         self.conn = sqlite3.connect(str(db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        file_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(files)")
+        }
+        if "metadata_json" not in file_columns:
+            self.conn.execute(
+                "ALTER TABLE files ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -144,14 +152,14 @@ class LocalDB:
         self.conn.executemany(
             """
             INSERT INTO files
-            (repo_id, rel_path, language, loc, complexity, is_entrypoint, centrality, imports_json, content_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (repo_id, rel_path, language, loc, complexity, is_entrypoint, centrality, imports_json, content_hash, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
                     repo_id, f["rel_path"], f["language"], f["loc"], f["complexity"],
                     int(f["is_entrypoint"]), float(f["centrality"]),
-                    json.dumps(f["imports"]), f["content_hash"],
+                    json.dumps(f["imports"]), f["content_hash"], json.dumps(f.get("metadata", {})),
                 )
                 for f in files
             ],
@@ -187,6 +195,7 @@ class LocalDB:
             d = dict(r)
             d["imports"] = json.loads(d["imports_json"])
             d["summary"] = json.loads(d["summary_json"]) if d["summary_json"] else None
+            d["metadata"] = json.loads(d["metadata_json"] or "{}")
             out.append(d)
         return out
 

@@ -13,6 +13,7 @@ class Settings:
     model_id: str = os.getenv("MODEL_ID", "nvidia/nemotron-3.5-lightning-30b-a3b")
 
     rate_limit_rpm: int = int(os.getenv("RATE_LIMIT_RPM", "35"))
+    nim_max_tokens: int = int(os.getenv("NIM_MAX_TOKENS", "8192"))
     max_file_bytes: int = int(os.getenv("MAX_FILE_BYTES", "100000"))
     max_files_per_repo: int = int(os.getenv("MAX_FILES_PER_REPO", "200"))
     top_k_summarize: int = int(os.getenv("TOP_K_SUMMARIZE", "18"))

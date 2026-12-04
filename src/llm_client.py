@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import json
+import logging
 import re
 import time
 from typing import TYPE_CHECKING, Any, Callable
@@ -43,9 +44,11 @@ class NemotronClient:
         base_url: str,
         model_id: str,
         rate_limit_rpm: int = 35,
+        max_tokens: int = 8192,
         dry_run: bool = False,
     ) -> None:
         self.model_id = model_id
+        self.max_tokens = max_tokens
         self.dry_run = dry_run
         self._min_interval = 60.0 / max(rate_limit_rpm, 1)
         self._last_call_ts = 0.0
@@ -85,7 +88,11 @@ class NemotronClient:
         if self.dry_run:
             return self._mock_response(system, user, on_token=on_token)
 
-        max_tokens = (reasoning_budget + output_tokens) if enable_thinking else output_tokens
+        request_max_tokens = (
+            max(self.max_tokens, reasoning_budget + output_tokens)
+            if enable_thinking
+            else min(self.max_tokens, output_tokens)
+        )
         extra_body: dict[str, Any] = {
             "chat_template_kwargs": {
                 "enable_thinking": enable_thinking,
@@ -105,9 +112,9 @@ class NemotronClient:
             t0 = time.monotonic()
             try:
                 if stream:
-                    res = self._stream_call(messages, max_tokens, temperature, extra_body, on_token, on_thought)
+                    res = self._stream_call(messages, request_max_tokens, temperature, extra_body, on_token, on_thought)
                 else:
-                    res = self._sync_call(messages, max_tokens, temperature, extra_body)
+                    res = self._sync_call(messages, request_max_tokens, temperature, extra_body)
                 res.latency_s = round(time.monotonic() - t0, 2)
                 self.total_calls += 1
                 self.total_prompt_tokens += res.prompt_tokens
@@ -141,6 +148,12 @@ class NemotronClient:
             temperature=temperature,
             extra_body=extra_body,
         )
+        finish_reason = getattr(resp.choices[0], "finish_reason", None)
+        if finish_reason == "length":
+            logging.getLogger(__name__).warning(
+                "NIM response reached max_tokens=%s; generated content may be truncated.",
+                max_tokens,
+            )
         msg = resp.choices[0].message
         reasoning = getattr(msg, "reasoning_content", None) or ""
         raw_content = msg.content or ""
@@ -178,6 +191,7 @@ class NemotronClient:
         reason_parts: list[str] = []
         p_tok, c_tok = 0, 0
         in_leaked_think = False
+        finish_reason: str | None = None
 
         for chunk in stream_resp:
             if getattr(chunk, "usage", None):
@@ -185,7 +199,9 @@ class NemotronClient:
                 c_tok = getattr(chunk.usage, "completion_tokens", 0) or c_tok
             if not chunk.choices:
                 continue
-            delta = chunk.choices[0].delta
+            choice = chunk.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+            delta = choice.delta
             rc = getattr(delta, "reasoning_content", None)
             if rc:
                 reason_parts.append(rc)
@@ -201,6 +217,11 @@ class NemotronClient:
                 if "</think>" in tok:
                     in_leaked_think = False
 
+        if finish_reason == "length":
+            logging.getLogger(__name__).warning(
+                "NIM streaming response reached max_tokens=%s; generated content may be truncated.",
+                max_tokens,
+            )
         clean_content, leaked = strip_think_tags("".join(content_parts))
         reasoning = "".join(reason_parts) or leaked
         return LLMResult(

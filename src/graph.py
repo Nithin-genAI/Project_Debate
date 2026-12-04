@@ -24,6 +24,7 @@ class DebateState(TypedDict):
     round_num: int
     max_rounds: int
     turns: list[dict[str, Any]]
+    cited_symbols: dict[str, list[str]]
     verdict: dict[str, Any]
 
 
@@ -58,6 +59,55 @@ STRICT RULES:
 1. EVIDENCE-CITATION RULE: Every technical claim MUST cite an exact backticked `file` or `file:symbol` from the provided Evidence Catalogs (e.g., `src/app.py:create_app`). Uncited claims are penalized by the Judge. Never invent file names or symbols.
 2. FACTUAL HONESTY & CONCESSION: If {opp_repo} has a genuinely better implementation or real-world advantage backed by evidence, explicitly acknowledge and concede that specific point before pivoting to your strongest counter-evidence.
 3. NO FLATTERY DRIFT: Be crisp, analytical, and adversarial where evidence warrants. Keep your turn to 160–240 words with bullet points."""
+
+
+SCORE_DIMENSIONS = {
+    "usecase_impact": "winner_usecase",
+    "technical_implementation": "winner_technical",
+    "code_quality": "winner_code_quality",
+    "evidence_rigor": "winner_evidence_rigor",
+}
+
+
+def _numeric_score(value: Any) -> int:
+    try:
+        score = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 5
+    return max(1, min(10, score))
+
+
+def finalize_judge_scores(verdict: dict[str, Any]) -> dict[str, Any]:
+    """Recompute totals and winners from numeric judge scores, never model declarations."""
+    scores = verdict.get("scores")
+    if not isinstance(scores, dict):
+        scores = {}
+    normalized: dict[str, dict[str, int]] = {}
+    for repo_key in ("repo_a", "repo_b"):
+        raw_repo_scores = scores.get(repo_key)
+        if not isinstance(raw_repo_scores, dict):
+            raw_repo_scores = {}
+        normalized[repo_key] = {
+            dimension: _numeric_score(raw_repo_scores.get(dimension, 5))
+            for dimension in SCORE_DIMENSIONS
+        }
+        normalized[repo_key]["total"] = sum(normalized[repo_key].values())
+
+    def winner(dimension: str | None) -> str:
+        score_a = normalized["repo_a"]["total" if dimension is None else dimension]
+        score_b = normalized["repo_b"]["total" if dimension is None else dimension]
+        if score_a == score_b:
+            return "tie"
+        return "repo_a" if score_a > score_b else "repo_b"
+
+    verdict["scores"] = normalized
+    verdict["winner_overall"] = winner(None)
+    verdict["category_winners"] = {
+        dimension: winner(dimension) for dimension in SCORE_DIMENSIONS
+    }
+    for dimension, field in SCORE_DIMENSIONS.items():
+        verdict[field] = verdict["category_winners"][dimension]
+    return verdict
 
 
 JUDGE_SYSTEM = """You are a strict, neutral Principal Engineer judging a factual comparison between Repo A and Repo B.
@@ -117,12 +167,22 @@ def build_debate_graph(
             bias = "Defend real-world utility AND technical pragmatism of Repo B."
             speaker = f"Agent B ({own})"
 
+        previously_cited = state.get("cited_symbols", {}).get(side, [])
         if on_turn_start:
             on_turn_start(r_idx, turn_num, speaker, topic)
 
+        repetition_guidance = ""
+        if r_idx > 1:
+            repetition_guidance = (
+                "Rounds 2–4: Do not repeat your earlier arguments verbatim. Refer to an earlier point only "
+                "to rebut a new opponent claim; otherwise add a distinct argument grounded in fresh evidence. "
+                "Prefer symbols not previously cited by you.\n"
+                f"SYMBOLS YOU ALREADY CITED: {', '.join(previously_cited) or 'none'}\n\n"
+            )
         user_prompt = (
             f"ROUND {r_idx}/{state['max_rounds']} — TOPIC: {topic}\n"
             f"INSTRUCTION: {guidance}\n\n"
+            f"{repetition_guidance}"
             f"{state['dossier_a']}\n\n{state['dossier_b']}\n\n"
             f"RECENT DEBATE TRANSCRIPT:\n{_format_history(state['turns'])}\n\n"
             f"Deliver {speaker}'s turn now."
@@ -155,7 +215,16 @@ def build_debate_graph(
         if on_turn_end:
             on_turn_end(turn_record)
 
-        updates: dict[str, Any] = {"turns": state["turns"] + [turn_record]}
+        cited_symbols = {
+            key: list(values)
+            for key, values in state.get("cited_symbols", {"A": [], "B": []}).items()
+        }
+        cited_symbols.setdefault(side, [])
+        cited_symbols[side] = list(dict.fromkeys([*cited_symbols[side], *valid_c]))
+        updates: dict[str, Any] = {
+            "turns": state["turns"] + [turn_record],
+            "cited_symbols": cited_symbols,
+        }
         if side == "B":
             updates["round_num"] = r_idx + 1
         return updates
@@ -199,6 +268,8 @@ def build_debate_graph(
         )
         try:
             verdict = extract_json(res.content)
+            if not isinstance(verdict, dict):
+                raise ValueError("Judge response must be a JSON object.")
         except Exception:
             verdict = {
                 "winner_overall": "tie",
@@ -213,7 +284,7 @@ def build_debate_graph(
                 "verdict_rationale": f"Fallback raw verdict (JSON parse error): {res.content[:800]}",
                 "caveats": ["Judge output required fallback parsing."],
             }
-        return {"verdict": verdict}
+        return {"verdict": finalize_judge_scores(verdict)}
 
     graph = StateGraph(DebateState)
     graph.add_node("agent_a", agent_a_node)

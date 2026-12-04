@@ -39,14 +39,24 @@ class RepoSummarizer:
         meta_files: dict[str, str],
         refresh: bool = False,
         on_status: Any = None,
+        source_texts: dict[str, str] | None = None,
+        production_signals: dict[str, Any] | None = None,
+        markdown_headers: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         repo = self.db.get_repo(repo_id)
         assert repo is not None, f"Repo {repo_id} not ingested yet."
+        source_texts = source_texts or {}
+        production_signals = production_signals or {}
+        markdown_headers = markdown_headers or {}
 
         if repo["rollup"] and not refresh:
+            cached_rollup = dict(repo["rollup"])
+            cached_rollup["production_signals"] = production_signals
+            cached_rollup["core_modules"] = self._core_modules(repo_id)
+            self.db.update_repo_rollup(repo_id, cached_rollup)
             if on_status:
                 on_status(f"[cache hit] {repo_id} already summarized in SQLite (0 LLM calls)")
-            return repo["rollup"]
+            return cached_rollup
 
         top_files = self.db.get_top_files(repo_id, limit=self.top_k)
         pending = [f for f in top_files if refresh or not f["summary"]]
@@ -60,11 +70,23 @@ class RepoSummarizer:
             for f in batch:
                 syms = self.db.get_file_symbols(repo_id, f["rel_path"])
                 sym_str = ", ".join(f"{s['kind']}:{s['name']}@L{s['line_start']}" for s in syms[:25])
-                code_path = root_dir / f["rel_path"]
-                snippet = code_path.read_text(encoding="utf-8", errors="ignore")[:3200] if code_path.exists() else ""
+                metadata = f.get("metadata") or {}
+                if metadata.get("skeletonized"):
+                    snippet = "[AST-ONLY SKELETON; source body omitted]\n" + "\n".join(
+                        [*f["imports"][:20], *(s["signature"] for s in syms[:30])]
+                    )
+                elif f["rel_path"] in source_texts:
+                    snippet = source_texts[f["rel_path"]][:3200]
+                else:
+                    code_path = root_dir / f["rel_path"]
+                    snippet = code_path.read_text(encoding="utf-8", errors="ignore")[:3200] if code_path.exists() else ""
+                headers = metadata.get("markdown_headers") or markdown_headers.get(f["rel_path"], [])
+                key_calls = metadata.get("key_calls") or []
                 prompt_blocks.append(
                     f"FILE: {f['rel_path']} ({f['language']}, {f['loc']} LOC, complexity={f['complexity']}, entrypoint={bool(f['is_entrypoint'])})\n"
                     f"SYMBOLS: {sym_str or 'none'}\n"
+                    f"NOTEBOOK MARKDOWN HEADERS: {', '.join(headers[:30]) or 'none'}\n"
+                    f"KEY NOTEBOOK LIBRARY CALLS: {', '.join(key_calls[:30]) or 'none'}\n"
                     f"IMPORTS: {', '.join(f['imports'][:12])}\n"
                     f"CODE SNIPPET:\n{snippet}"
                 )
@@ -102,12 +124,18 @@ class RepoSummarizer:
                 "entrypoint": bool(f["is_entrypoint"]),
                 "symbols": sym_names,
                 "summary": f["summary"],
+                "in_degree": (f.get("metadata") or {}).get("in_degree", 0),
+                "key_calls": (f.get("metadata") or {}).get("key_calls", []),
+                "markdown_headers": (f.get("metadata") or {}).get("markdown_headers", []),
             })
 
         meta_digest = {k: v[:2500] for k, v in list(meta_files.items())[:4]}
+        core_modules = self._core_modules(repo_id)
         rollup_prompt = (
             f"REPO: {repo_id} (branch={repo['branch']}, analyzed_files={repo['analyzed_files']}, total_loc={repo['total_loc']})\n"
             f"LANGUAGES (LOC): {json.dumps(repo['languages'])}\n"
+            f"DETERMINISTIC PRODUCTION SIGNALS: {json.dumps(production_signals, indent=2)}\n"
+            f"INTERNAL IMPORT GRAPH CORE MODULES: {json.dumps(core_modules, indent=2)}\n"
             f"METADATA / README EXCERPTS:\n{json.dumps(meta_digest, indent=2)}\n\n"
             f"TOP AST-INDEXED FILES & SUMMARIES:\n{json.dumps(file_digest, indent=2)}"
         )
@@ -132,8 +160,18 @@ class RepoSummarizer:
                 "technical_gaps_or_risks": ["Rollup JSON parsing failed; raw fallback used."],
             }
 
+        rollup["production_signals"] = production_signals
+        rollup["core_modules"] = core_modules
         self.db.update_repo_rollup(repo_id, rollup)
         return rollup
+
+    def _core_modules(self, repo_id: str, limit: int = 5) -> list[dict[str, Any]]:
+        core_modules = []
+        for file in self.db.get_top_files(repo_id, limit=self.top_k):
+            in_degree = (file.get("metadata") or {}).get("in_degree", file.get("centrality", 0))
+            if in_degree:
+                core_modules.append({"file": file["rel_path"], "in_degree": in_degree})
+        return core_modules[:limit]
 
     def build_evidence_dossier(self, repo_id: str) -> str:
         """Compact factual dossier + verified symbol table handed to debaters & judge."""
@@ -155,6 +193,15 @@ class RepoSummarizer:
             lines.append(
                 f"- `{f['rel_path']}` (LOC={f['loc']}, cx={f['complexity']}, ep={int(f['is_entrypoint'])}) | {role} | Note: {qnote}"
             )
+            metadata = f.get("metadata") or {}
+            if metadata.get("key_calls"):
+                lines.append(f"  Key notebook calls: {', '.join(metadata['key_calls'][:20])}")
+            if f["rel_path"].lower().endswith(".ipynb") and f["imports"]:
+                lines.append(f"  Notebook imports: {', '.join(f['imports'][:20])}")
+            if metadata.get("markdown_headers"):
+                lines.append(f"  Notebook headings: {' | '.join(metadata['markdown_headers'][:20])}")
+            if metadata.get("skeletonized"):
+                lines.append("  Analysis mode: AST-only skeleton; source body omitted.")
             if sym_list:
                 lines.append(f"  Symbols: {sym_list}")
         return "\n".join(lines)
