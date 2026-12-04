@@ -44,7 +44,12 @@ def main() -> int:
     rounds = args.rounds or cfg.debate_rounds
     top_k = args.top_k or cfg.top_k_summarize
     db = LocalDB(cfg.db_path)
-    ingestor = RepoIngestor(cfg.repos_dir, cfg.max_file_bytes, cfg.max_files_per_repo)
+    ingestor = RepoIngestor(
+        cfg.repos_dir,
+        cfg.max_file_bytes,
+        cfg.max_files_per_repo,
+        cfg.github_download_timeout_seconds,
+    )
     parser = CodeParser()
     llm = NemotronClient(
         api_key=cfg.nvidia_api_key,

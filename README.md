@@ -162,6 +162,7 @@ Settings are loaded from `.env` (or the process environment). Paths are relative
 | `MODEL_ID` | `nvidia/nemotron-3.5-lightning-30b-a3b` | Model used for summaries, debate turns, and judging. |
 | `RATE_LIMIT_RPM` | `35` | Minimum-call pacing based on the configured requests-per-minute limit. |
 | `NIM_MAX_TOKENS` | `8192` | Response token budget; reasoning calls reserve room for reasoning and answer content. |
+| `GITHUB_DOWNLOAD_TIMEOUT_SECONDS` | `300` | Maximum time allowed for each GitHub archive download attempt. |
 | `MAX_FILE_BYTES` | `100000` | Size threshold above which source bodies are replaced with AST-only skeleton evidence. |
 | `MAX_FILES_PER_REPO` | `200` | Maximum number of source files selected for parsing. |
 | `TOP_K_SUMMARIZE` | `18` | Ranked source files to summarize per repository. |

@@ -79,10 +79,17 @@ def parse_github_ref(raw: str) -> tuple[str, str, str]:
 
 
 class RepoIngestor:
-    def __init__(self, repos_dir: Path, max_file_bytes: int = 100_000, max_files: int = 200):
+    def __init__(
+        self,
+        repos_dir: Path,
+        max_file_bytes: int = 100_000,
+        max_files: int = 200,
+        download_timeout_seconds: int = 300,
+    ):
         self.repos_dir = repos_dir
         self.max_file_bytes = max_file_bytes
         self.max_files = max_files
+        self.download_timeout_seconds = download_timeout_seconds
 
     def ingest(self, repo_ref: str, refresh: bool = False) -> IngestResult:
         owner, name, url = parse_github_ref(repo_ref)
@@ -114,7 +121,17 @@ class RepoIngestor:
         for branch in branches:
             zip_url = f"https://github.com/{owner}/{name}/archive/refs/heads/{branch}.zip"
             proc = subprocess.run(
-                ["curl", "-fsSL", "--retry", "2", "--max-time", "60", "-o", str(zip_path), zip_url],
+                [
+                    "curl",
+                    "-fsSL",
+                    "--retry",
+                    "2",
+                    "--max-time",
+                    str(self.download_timeout_seconds),
+                    "-o",
+                    str(zip_path),
+                    zip_url,
+                ],
                 capture_output=True,
                 text=True,
             )

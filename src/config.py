@@ -16,6 +16,7 @@ class Settings:
     nim_max_tokens: int = int(os.getenv("NIM_MAX_TOKENS", "8192"))
     max_file_bytes: int = int(os.getenv("MAX_FILE_BYTES", "100000"))
     max_files_per_repo: int = int(os.getenv("MAX_FILES_PER_REPO", "200"))
+    github_download_timeout_seconds: int = int(os.getenv("GITHUB_DOWNLOAD_TIMEOUT_SECONDS", "300"))
     top_k_summarize: int = int(os.getenv("TOP_K_SUMMARIZE", "18"))
     summary_batch_size: int = int(os.getenv("SUMMARY_BATCH_SIZE", "3"))
     debate_rounds: int = int(os.getenv("DEBATE_ROUNDS", "4"))
