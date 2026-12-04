@@ -29,6 +29,22 @@ class DebateState(TypedDict):
 
 
 CITATION_RE = re.compile(r"`([A-Za-z0-9_./-]+(?::[A-Za-z0-9_]+)?)`")
+WEB_TLDS = {
+    "ai", "app", "au", "biz", "ca", "cloud", "co", "com", "de", "dev",
+    "edu", "fr", "gg", "gov", "in", "info", "int", "io", "jp", "me",
+    "mil", "net", "org", "tech", "tv", "uk", "us", "xyz",
+}
+
+
+def _is_bare_web_domain(reference: str) -> bool:
+    if "/" in reference or ":" in reference:
+        return False
+    labels = reference.lower().rstrip(".").split(".")
+    return (
+        len(labels) >= 2
+        and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) for label in labels)
+        and labels[-1] in WEB_TLDS
+    )
 
 
 def verify_citations(text: str, valid_a: set[str], valid_b: set[str]) -> tuple[list[str], list[str]]:
@@ -46,6 +62,8 @@ def verify_citations(text: str, valid_a: set[str], valid_b: set[str]) -> tuple[l
         seen.add(ref)
         if ref in all_valid:
             valid_found.append(ref)
+        elif _is_bare_web_domain(ref):
+            continue
         else:
             invalid_found.append(ref)
     return valid_found, invalid_found

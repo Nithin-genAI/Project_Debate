@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -6,17 +7,17 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
+    HRFlowable,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
     Table,
     TableStyle,
-    HRFlowable,
-    PageBreak,
 )
 
 NAVY = colors.HexColor("#1B2A4A")
@@ -27,22 +28,78 @@ LIGHT_BG = colors.HexColor("#F1F5F9")
 BORDER = colors.HexColor("#CBD5E1")
 WARN_BG = colors.HexColor("#FEF3C7")
 
+INLINE_MATH_RE = re.compile(r"(?<!\\)\$\$(.+?)(?<!\\)\$\$|(?<!\\)\$(.+?)(?<!\\)\$", re.DOTALL)
+LATEX_PARENS_RE = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]", re.DOTALL)
 
-def _esc(val: Any) -> str:
-    text = str(val or "")
-    text = re.sub(r"(?<!\\)\$+(.*?)(?<!\\)\$+", r"\1", text, flags=re.DOTALL)
-    text = re.sub(r"\\\(|\\\)|\\\[|\\\]", "", text)
+
+def _clean_text(value: Any) -> str:
+    text = str(value if value is not None else "")
+    text = INLINE_MATH_RE.sub(lambda match: match.group(1) or match.group(2) or "", text)
+    text = LATEX_PARENS_RE.sub(lambda match: match.group(1) or match.group(2) or "", text)
     text = text.replace("`", "")
     text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text, flags=re.DOTALL)
     text = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"\1", text, flags=re.DOTALL)
-    return escape(text).replace("\n", "<br/>")
+    return text.strip()
 
 
-def _clip(val: Any, limit: int) -> str:
-    text = " ".join(str(val or "").split())
-    if len(text) > limit:
-        text = text[: limit - 3].rstrip() + "..."
-    return _esc(text)
+def _esc(value: Any) -> str:
+    escaped = escape(_clean_text(value))
+    escaped = re.sub(r"([/:_])(?=\S)", r"\1&#8203;", escaped)
+    return escaped.replace("\n", "<br/>")
+
+
+def _paragraph(value: Any, style: ParagraphStyle) -> Paragraph:
+    return Paragraph(_esc(value), style)
+
+
+def _paragraphs(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if value is None:
+        return []
+    return [part.strip() for part in re.split(r"\n\s*\n", str(value)) if part.strip()]
+
+
+def _items(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if value is None:
+        return []
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def _bullet(value: Any, style: ParagraphStyle, lead: str | None = None) -> Paragraph:
+    raw = str(value if value is not None else "").strip()
+    raw = re.sub(r"^\s*[-*•]\s*", "", raw)
+    suffix = ""
+
+    if lead is not None:
+        body = _clean_text(raw)
+        heading = _clean_text(lead).rstrip(":")
+        suffix = ":"
+    else:
+        bold_lead = re.match(r"^\*\*(.+?)\*\*:?\s*(.*)$", raw, re.DOTALL)
+        if bold_lead:
+            heading = _clean_text(bold_lead.group(1)).rstrip(":")
+            body = _clean_text(bold_lead.group(2))
+            suffix = ":"
+        else:
+            cleaned = _clean_text(raw)
+            label_match = re.match(r"^([^:\n]{1,70}):\s*(.*)$", cleaned, re.DOTALL)
+            if label_match and "/" not in label_match.group(1):
+                heading = label_match.group(1).strip()
+                body = label_match.group(2).strip()
+                suffix = ":"
+            else:
+                words = cleaned.split()
+                heading = " ".join(words[:4])
+                body = " ".join(words[4:])
+
+    content = f"&#8226; <b>{_esc(heading)}{suffix}</b>"
+    if body:
+        content += f" {_esc(body)}"
+    return Paragraph(content, style)
 
 
 def _winner_label(key: str, repo_a_id: str, repo_b_id: str) -> str:
@@ -53,6 +110,238 @@ def _winner_label(key: str, repo_a_id: str, repo_b_id: str) -> str:
     return "TIE"
 
 
+def _winner_for_dimension(
+    verdict: dict[str, Any],
+    dimension: str,
+    fallback_field: str,
+    repo_a_id: str,
+    repo_b_id: str,
+) -> str:
+    winners = verdict.get("category_winners") or {}
+    key = winners.get(dimension, verdict.get(fallback_field, "tie"))
+    return _winner_label(key, repo_a_id, repo_b_id)
+
+
+def _table_widths(doc: SimpleDocTemplate, weights: tuple[float, ...]) -> list[float]:
+    total = sum(weights)
+    widths = [doc.width * weight / total for weight in weights]
+    widths[-1] = doc.width - sum(widths[:-1])
+    return widths
+
+
+def _table_style(header_color: colors.Color = SLATE) -> TableStyle:
+    return TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), header_color),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
+        ("INNERGRID", (0, 0), (-1, -1), 0.3, BORDER),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ])
+
+
+def _repo_rollup(repo: dict[str, Any]) -> dict[str, Any]:
+    rollup = repo.get("rollup")
+    return rollup if isinstance(rollup, dict) else {}
+
+
+def _rollup_text(rollup: dict[str, Any], key: str, fallback: str = "Not provided.") -> str:
+    value = rollup.get(key)
+    if value is None or value == "":
+        return str(rollup.get("core_purpose") or fallback)
+    return str(value)
+
+
+def _stack_text(rollup: dict[str, Any]) -> str:
+    stack = rollup.get("tech_stack") or []
+    if isinstance(stack, (list, tuple)):
+        return ", ".join(str(item) for item in stack)
+    return str(stack)
+
+
+def _profile_use_case(rollup: dict[str, Any]) -> str:
+    use_case = _rollup_text(rollup, "real_world_usecase")
+    target_users = rollup.get("target_users")
+    if target_users:
+        use_case += f" Target users: {target_users}"
+    return use_case
+
+
+def _profile_architecture(rollup: dict[str, Any]) -> str:
+    architecture = _rollup_text(rollup, "architecture_overview")
+    stack = _stack_text(rollup)
+    if stack:
+        architecture += f" Technology stack: {stack}."
+    modules = rollup.get("core_modules") or []
+    if isinstance(modules, list) and modules:
+        module_names = []
+        for module in modules:
+            if isinstance(module, dict) and module.get("file"):
+                degree = module.get("in_degree")
+                suffix = f" (imported by {degree} files)" if degree is not None else ""
+                module_names.append(f"{module['file']}{suffix}")
+        if module_names:
+            architecture += f" Core modules: {', '.join(module_names)}."
+    return architecture
+
+
+def _coverage(repo: dict[str, Any]) -> str:
+    languages = repo.get("languages") or {}
+    language_loc = ", ".join(
+        f"{name}: {loc} LOC"
+        for name, loc in sorted(languages.items(), key=lambda item: (-item[1], item[0]))
+    )
+    coverage = (
+        f"{repo.get('analyzed_files', 0)} of {repo.get('total_files_found', 0)} files analyzed; "
+        f"{repo.get('total_loc', 0):,} LOC; branch {repo.get('branch', 'unknown')}"
+    )
+    if language_loc:
+        coverage += f" ({language_loc})"
+    return coverage
+
+
+def _engineering_signal(repo: dict[str, Any]) -> str:
+    rollup = _repo_rollup(repo)
+    signals = rollup.get("production_signals") or {}
+    if not isinstance(signals, dict):
+        return "Production signals unavailable."
+    test_files = signals.get("test_file_count", "not reported")
+    assertions = signals.get("test_assertion_count", "not reported")
+    infrastructure = signals.get("infrastructure") or {}
+    if isinstance(infrastructure, dict):
+        enabled = [name.replace("_", " ") for name, present in infrastructure.items() if present]
+        infra_text = ", ".join(enabled) if enabled else "no detected infrastructure markers"
+    else:
+        infra_text = "infrastructure markers unavailable"
+    return f"{test_files} test files, {assertions} assert statements; {infra_text}"
+
+
+def _executive_summary(
+    repo_a: dict[str, Any],
+    repo_b: dict[str, Any],
+    verdict: dict[str, Any],
+    styles: dict[str, ParagraphStyle],
+) -> list[Paragraph]:
+    repo_a_id = str(repo_a["repo_id"])
+    repo_b_id = str(repo_b["repo_id"])
+    rationale = _paragraphs(verdict.get("verdict_rationale"))
+    if rationale:
+        lead = "Comparative assessment"
+        summary = [Paragraph(f"<b>{lead}:</b> {_esc(text)}", styles["body"]) for text in rationale]
+    else:
+        summary = []
+
+    summary.append(Paragraph(
+        f"<b>Engineering rigor and scope:</b> {_esc(repo_a_id)} — {_esc(_engineering_signal(repo_a))}; "
+        f"{_esc(repo_b_id)} — {_esc(_engineering_signal(repo_b))}. "
+        f"Coverage: {_esc(_coverage(repo_a))}; {_esc(_coverage(repo_b))}.",
+        styles["body"],
+    ))
+    return summary
+
+
+def _score_rows(
+    repo_a: dict[str, Any],
+    repo_b: dict[str, Any],
+    verdict: dict[str, Any],
+    styles: dict[str, ParagraphStyle],
+) -> list[list[Paragraph]]:
+    repo_a_id, repo_b_id = str(repo_a["repo_id"]), str(repo_b["repo_id"])
+    scores = verdict.get("scores") or {}
+    scores_a = scores.get("repo_a") or {}
+    scores_b = scores.get("repo_b") or {}
+    categories = [
+        ("Real-World Usecase & Impact", "usecase_impact", "winner_usecase"),
+        ("Technical Implementation", "technical_implementation", "winner_technical"),
+        ("Code Quality & Maintainability", "code_quality", "winner_code_quality"),
+        ("Evidence & Citation Rigor", "evidence_rigor", "winner_evidence_rigor"),
+    ]
+    rows = [[
+        _paragraph("Criterion", styles["table_header"]),
+        _paragraph(repo_a_id, styles["table_header"]),
+        _paragraph(repo_b_id, styles["table_header"]),
+        _paragraph("Winner", styles["table_header"]),
+    ]]
+    for label, dimension, fallback in categories:
+        rows.append([
+            _paragraph(label, styles["table_body"]),
+            _paragraph(scores_a.get(dimension, "-"), styles["score"]),
+            _paragraph(scores_b.get(dimension, "-"), styles["score"]),
+            _paragraph(
+                _winner_for_dimension(verdict, dimension, fallback, repo_a_id, repo_b_id),
+                styles["table_body"],
+            ),
+        ])
+    rows.append([
+        _paragraph("TOTAL (out of 40)", styles["table_body_bold"]),
+        _paragraph(scores_a.get("total", "-"), styles["score_bold"]),
+        _paragraph(scores_b.get("total", "-"), styles["score_bold"]),
+        _paragraph(
+            _winner_label(verdict.get("winner_overall", "tie"), repo_a_id, repo_b_id),
+            styles["table_body_bold"],
+        ),
+    ])
+    return rows
+
+
+def _profile_section(
+    story: list[Any],
+    label: str,
+    repo: dict[str, Any],
+    styles: dict[str, ParagraphStyle],
+) -> None:
+    rollup = _repo_rollup(repo)
+    languages = repo.get("languages") or {}
+    language_loc = ", ".join(
+        f"{name}: {loc} LOC"
+        for name, loc in sorted(languages.items(), key=lambda item: (-item[1], item[0]))
+    )
+    heading = f"{label} — {repo['repo_id']} (branch: {repo.get('branch', 'unknown')})"
+    story.append(Paragraph(_esc(heading), styles["h2"]))
+    stats = (
+        f"Files analyzed: {repo.get('analyzed_files', 0)} / {repo.get('total_files_found', 0)}"
+        f" | Total LOC: {repo.get('total_loc', 0):,}"
+    )
+    if language_loc:
+        stats += f" | LOC by language: {language_loc}"
+    story.append(_paragraph(stats, styles["meta"]))
+
+    story.append(Paragraph("Use case", styles["h3"]))
+    story.append(_paragraph(_profile_use_case(rollup), styles["body"]))
+
+    story.append(Paragraph("Architecture", styles["h3"]))
+    story.append(_paragraph(_profile_architecture(rollup), styles["body"]))
+
+    for label, key in (
+        ("Strengths", "notable_strengths"),
+        ("Risks", "technical_gaps_or_risks"),
+    ):
+        story.append(Paragraph(label, styles["h3"]))
+        items = _items(rollup.get(key))
+        if not items:
+            items = ["No details were provided in the repository rollup."]
+        story.extend(_bullet(item, styles["bullet"]) for item in items)
+
+
+def _score_description(
+    verdict: dict[str, Any],
+    repo_a_id: str,
+    repo_b_id: str,
+    dimension: str,
+    fallback: str,
+    label: str,
+) -> str:
+    scores = verdict.get("scores") or {}
+    scores_a = scores.get("repo_a") or {}
+    scores_b = scores.get("repo_b") or {}
+    winner = _winner_for_dimension(verdict, dimension, fallback, repo_a_id, repo_b_id)
+    if winner == "TIE":
+        return f"The repositories tied on {label} ({scores_a.get(dimension, '-')}–{scores_b.get(dimension, '-')} points)."
+    return f"{winner} prevailed on {label} ({scores_a.get(dimension, '-')}–{scores_b.get(dimension, '-')} points)."
+
+
 def generate_pdf_report(
     output_path: Path,
     repo_a: dict[str, Any],
@@ -61,321 +350,291 @@ def generate_pdf_report(
     verdict: dict[str, Any],
     telemetry: dict[str, Any],
 ) -> Path:
+    _ = (turns, telemetry)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    styles = getSampleStyleSheet()
 
-    title_s = ParagraphStyle("TitleCustom", parent=styles["Title"], textColor=NAVY, fontSize=20, leading=24, spaceAfter=6)
-    h1_s = ParagraphStyle("H1Custom", parent=styles["Heading1"], textColor=NAVY, fontSize=13, leading=16, spaceBefore=12, spaceAfter=5)
-    h2_s = ParagraphStyle("H2Custom", parent=styles["Heading2"], textColor=ACCENT, fontSize=10.5, leading=13, spaceBefore=8, spaceAfter=3)
-    body_s = ParagraphStyle("BodyCustom", parent=styles["BodyText"], textColor=SLATE, fontSize=9.2, leading=13, spaceAfter=5)
-    meta_s = ParagraphStyle(
-        "MetaCustom",
-        parent=styles["BodyText"],
-        textColor=MUTED,
-        fontSize=8.2,
-        leading=11,
-        spaceAfter=4,
-        splitLongWords=1,
-    )
-    citation_s = ParagraphStyle(
-        "CitationCustom",
-        parent=meta_s,
-        fontName="Courier",
-        fontSize=7.5,
-        leading=9,
-        splitLongWords=1,
-        wordWrap="CJK",
-    )
+    styles = {
+        "title": ParagraphStyle(
+            "ReportTitle",
+            fontName="Helvetica-Bold",
+            fontSize=18,
+            leading=24.3,
+            textColor=NAVY,
+            spaceAfter=2,
+        ),
+        "subtitle": ParagraphStyle(
+            "ReportSubtitle",
+            fontName="Helvetica",
+            fontSize=8.5,
+            leading=11.475,
+            textColor=MUTED,
+            spaceAfter=3,
+        ),
+        "h1": ParagraphStyle(
+            "ReportH1",
+            fontName="Helvetica-Bold",
+            fontSize=13,
+            leading=17.55,
+            textColor=NAVY,
+            spaceBefore=5,
+            spaceAfter=4,
+            keepWithNext=True,
+        ),
+        "h2": ParagraphStyle(
+            "ReportH2",
+            fontName="Helvetica-Bold",
+            fontSize=10.5,
+            leading=14.175,
+            textColor=ACCENT,
+            spaceBefore=7,
+            spaceAfter=3,
+            keepWithNext=True,
+        ),
+        "h3": ParagraphStyle(
+            "ReportH3",
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            leading=12.15,
+            textColor=NAVY,
+            spaceBefore=3,
+            spaceAfter=2,
+            keepWithNext=True,
+        ),
+        "body": ParagraphStyle(
+            "ReportBody",
+            fontName="Helvetica",
+            fontSize=8.4,
+            leading=11.34,
+            textColor=SLATE,
+            spaceAfter=4,
+            splitLongWords=1,
+        ),
+        "meta": ParagraphStyle(
+            "ReportMeta",
+            fontName="Helvetica",
+            fontSize=7.6,
+            leading=10.26,
+            textColor=MUTED,
+            spaceAfter=3,
+            splitLongWords=1,
+        ),
+        "bullet": ParagraphStyle(
+            "ReportBullet",
+            fontName="Helvetica",
+            fontSize=8.1,
+            leading=10.935,
+            textColor=SLATE,
+            leftIndent=11,
+            firstLineIndent=-9,
+            spaceAfter=2,
+            splitLongWords=1,
+        ),
+        "banner_header": ParagraphStyle(
+            "BannerHeader",
+            fontName="Helvetica-Bold",
+            fontSize=7.2,
+            leading=9.72,
+            textColor=colors.white,
+            alignment=TA_CENTER,
+        ),
+        "banner_winner": ParagraphStyle(
+            "BannerWinner",
+            fontName="Helvetica-Bold",
+            fontSize=8.5,
+            leading=11.475,
+            textColor=NAVY,
+            alignment=TA_CENTER,
+        ),
+        "table_header": ParagraphStyle(
+            "TableHeader",
+            fontName="Helvetica-Bold",
+            fontSize=7.2,
+            leading=9.72,
+            textColor=colors.white,
+        ),
+        "table_body": ParagraphStyle(
+            "TableBody",
+            fontName="Helvetica",
+            fontSize=7.5,
+            leading=10.125,
+            textColor=SLATE,
+            splitLongWords=1,
+        ),
+        "table_body_bold": ParagraphStyle(
+            "TableBodyBold",
+            fontName="Helvetica-Bold",
+            fontSize=7.5,
+            leading=10.125,
+            textColor=NAVY,
+            splitLongWords=1,
+        ),
+        "score": ParagraphStyle(
+            "ScoreCell",
+            fontName="Helvetica",
+            fontSize=8,
+            leading=10.8,
+            textColor=SLATE,
+            alignment=TA_CENTER,
+        ),
+        "score_bold": ParagraphStyle(
+            "ScoreCellBold",
+            fontName="Helvetica-Bold",
+            fontSize=8,
+            leading=10.8,
+            textColor=NAVY,
+            alignment=TA_CENTER,
+        ),
+    }
 
+    repo_a_id, repo_b_id = str(repo_a["repo_id"]), str(repo_b["repo_id"])
     doc = SimpleDocTemplate(
         str(output_path),
         pagesize=A4,
         leftMargin=16 * mm,
         rightMargin=16 * mm,
-        topMargin=16 * mm,
-        bottomMargin=16 * mm,
-        title=f"RepoDebate Report: {repo_a['repo_id']} vs {repo_b['repo_id']}",
+        topMargin=13 * mm,
+        bottomMargin=13 * mm,
+        title=f"RepoDebate Executive Report: {repo_a_id} vs {repo_b_id}",
+        author="RepoDebate AI",
     )
-
     story: list[Any] = []
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    winner_overall = _winner_label(verdict.get("winner_overall", "tie"), repo_a["repo_id"], repo_b["repo_id"])
-    winner_usecase = _winner_label(verdict.get("winner_usecase", "tie"), repo_a["repo_id"], repo_b["repo_id"])
-    winner_tech = _winner_label(verdict.get("winner_technical", "tie"), repo_a["repo_id"], repo_b["repo_id"])
+    generated_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    story.append(Paragraph("RepoDebate AI — Factual Technical & Usecase Verdict", title_s))
+    story.append(Paragraph("RepoDebate AI — Executive Report", styles["title"]))
     story.append(Paragraph(
-        f"<b>{_esc(repo_a['repo_id'])}</b> vs <b>{_esc(repo_b['repo_id'])}</b> &nbsp;|&nbsp; "
-        f"Generated: {ts} &nbsp;|&nbsp; Model: {_esc(telemetry.get('model_id'))}",
-        meta_s,
+        f"<b>{_esc(repo_a_id)} vs {_esc(repo_b_id)}</b> &nbsp;|&nbsp; Generated {generated_date}",
+        styles["subtitle"],
     ))
-    story.append(HRFlowable(width="100%", thickness=1.2, color=NAVY, spaceAfter=8))
+    story.append(HRFlowable(width="100%", thickness=1.2, color=NAVY, spaceAfter=5))
 
+    overall_winner = _winner_label(verdict.get("winner_overall", "tie"), repo_a_id, repo_b_id)
+    usecase_winner = _winner_for_dimension(
+        verdict, "usecase_impact", "winner_usecase", repo_a_id, repo_b_id,
+    )
+    technical_winner = _winner_for_dimension(
+        verdict, "technical_implementation", "winner_technical", repo_a_id, repo_b_id,
+    )
     banner = Table(
         [
-            ["OVERALL WINNER", "REAL-WORLD USECASE WINNER", "TECHNICAL IMPLEMENTATION WINNER"],
             [
-                Paragraph(f"<b>{_esc(winner_overall)}</b>", body_s),
-                Paragraph(f"<b>{_esc(winner_usecase)}</b>", body_s),
-                Paragraph(f"<b>{_esc(winner_tech)}</b>", body_s),
+                _paragraph("OVERALL WINNER", styles["banner_header"]),
+                _paragraph("REAL-WORLD USECASE WINNER", styles["banner_header"]),
+                _paragraph("TECHNICAL IMPLEMENTATION WINNER", styles["banner_header"]),
+            ],
+            [
+                _paragraph(overall_winner, styles["banner_winner"]),
+                _paragraph(usecase_winner, styles["banner_winner"]),
+                _paragraph(technical_winner, styles["banner_winner"]),
             ],
         ],
-        colWidths=[59 * mm, 59 * mm, 59 * mm],
+        colWidths=_table_widths(doc, (1, 1, 1)),
+        repeatRows=1,
     )
     banner.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, 0), 8),
         ("BACKGROUND", (0, 1), (-1, 1), LIGHT_BG),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("BOX", (0, 0), (-1, -1), 0.6, BORDER),
         ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
-        ("PADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
     ]))
-    story.append(banner)
-    story.append(Spacer(1, 8))
+    story.extend([banner, Spacer(1, 5)])
 
-    scores = verdict.get("scores", {})
-    sa = scores.get("repo_a", {})
-    sb = scores.get("repo_b", {})
-    category_winners = verdict.get("category_winners") or {}
     score_table = Table(
-        [
-            ["Criterion", repo_a["repo_id"], repo_b["repo_id"], "Winner"],
-            [
-                "Real-World Usecase & Impact",
-                sa.get("usecase_impact", "-"),
-                sb.get("usecase_impact", "-"),
-                Paragraph(_esc(_winner_label(category_winners.get("usecase_impact", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
-            ],
-            [
-                "Technical Implementation",
-                sa.get("technical_implementation", "-"),
-                sb.get("technical_implementation", "-"),
-                Paragraph(_esc(_winner_label(category_winners.get("technical_implementation", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
-            ],
-            [
-                "Code Quality & Maintainability",
-                sa.get("code_quality", "-"),
-                sb.get("code_quality", "-"),
-                Paragraph(_esc(_winner_label(category_winners.get("code_quality", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
-            ],
-            [
-                "Evidence & Citation Rigor",
-                sa.get("evidence_rigor", "-"),
-                sb.get("evidence_rigor", "-"),
-                Paragraph(_esc(_winner_label(category_winners.get("evidence_rigor", "tie"), repo_a["repo_id"], repo_b["repo_id"])), meta_s),
-            ],
-            [
-                "TOTAL (out of 40)",
-                sa.get("total", "-"),
-                sb.get("total", "-"),
-                Paragraph(_esc(winner_overall), meta_s),
-            ],
-        ],
-        colWidths=[59 * mm, 32 * mm, 32 * mm, 48 * mm],
+        _score_rows(repo_a, repo_b, verdict, styles),
+        colWidths=_table_widths(doc, (0.35, 0.17, 0.17, 0.31)),
+        repeatRows=1,
     )
+    score_table.setStyle(_table_style())
     score_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), SLATE),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
         ("BACKGROUND", (0, -1), (-1, -1), LIGHT_BG),
-        ("ALIGN", (1, 1), (-1, -1), "CENTER"),
-        ("FONTSIZE", (0, 0), (-1, -1), 8.8),
-        ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
-        ("INNERGRID", (0, 0), (-1, -1), 0.3, BORDER),
-        ("PADDING", (0, 0), (-1, -1), 5),
+        ("ALIGN", (1, 1), (2, -1), "CENTER"),
     ]))
     story.append(score_table)
-    story.append(Spacer(1, 6))
+    story.append(Paragraph("Comprehensive Executive Summary", styles["h1"]))
+    story.extend(_executive_summary(repo_a, repo_b, verdict, styles))
 
-    story.append(Paragraph("Executive Summary", h1_s))
-    story.append(Paragraph(_clip(verdict.get("verdict_rationale", ""), 650), body_s))
-
-    profile_rows: list[list[Any]] = [["Comparison", repo_a["repo_id"], repo_b["repo_id"]]]
-    for label, key in [
-        ("Use case", "real_world_usecase"),
-        ("Architecture", "architecture_overview"),
-    ]:
-        cells: list[Any] = [label]
-        for repo in [repo_a, repo_b]:
-            rollup = repo.get("rollup") or {}
-            value = rollup.get(key) or rollup.get("core_purpose", "")
-            cells.append(Paragraph(_clip(value, 190), meta_s))
-        profile_rows.append(cells)
-
-    profile_rows.append([
-        "Coverage",
-        f"{repo_a['analyzed_files']}/{repo_a['total_files_found']} files | "
-        f"{repo_a['total_loc']:,} LOC | {repo_a['branch']}",
-        f"{repo_b['analyzed_files']}/{repo_b['total_files_found']} files | "
-        f"{repo_b['total_loc']:,} LOC | {repo_b['branch']}",
-    ])
-
-    profile_table = Table(profile_rows, colWidths=[28 * mm, 76 * mm, 76 * mm])
-    profile_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), SLATE),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
-        ("INNERGRID", (0, 0), (-1, -1), 0.3, BORDER),
-        ("BACKGROUND", (0, 1), (-1, -1), LIGHT_BG),
-        ("PADDING", (0, 0), (-1, -1), 5),
-    ]))
-    story.append(profile_table)
-
-    valid_citations = {citation for turn in turns for citation in turn.get("cited_valid", [])}
-    decisive = [
-        item for item in (verdict.get("decisive_evidence") or [])
-        if item.get("citation") in valid_citations
-    ][:3]
-    story.append(Paragraph("Evidence highlights", h2_s))
-    if decisive:
-        for item in decisive:
-            repo_label = _winner_label(item.get("repo", ""), repo_a["repo_id"], repo_b["repo_id"])
-            story.append(Paragraph(
-                f"<b>{_esc(repo_label)} — {_clip(item.get('citation', ''), 100)}</b>: "
-                f"{_clip(item.get('why_it_mattered', ''), 180)}",
-                meta_s,
-            ))
-    else:
-        story.append(Paragraph("No judge-selected citation also appeared as verified in the debate.", meta_s))
-
-    story.append(Paragraph(
-        "<b>Scope:</b> Static source analysis and model-assisted review; code is not executed and "
-        "scores are not runtime benchmarks.",
-        meta_s,
-    ))
-    story.append(Paragraph(
-        f"<b>Model usage:</b> {telemetry.get('total_calls', 0)} calls | "
-        f"{telemetry.get('prompt_tokens', 0) + telemetry.get('completion_tokens', 0):,} tokens | "
-        f"{len(valid_citations)} unique verified citations",
-        meta_s,
-    ))
-
-    story.append(PageBreak())
-    story.append(Paragraph("Appendix — Full Debate Record", h1_s))
-
-    story.append(Paragraph("Repository Profiles", h2_s))
-    for label, repo in [("Repo A", repo_a), ("Repo B", repo_b)]:
-        rollup = repo.get("rollup") or {}
-        languages = ", ".join(
-            f"{name}: {loc} LOC"
-            for name, loc in sorted(repo["languages"].items(), key=lambda item: -item[1])[:5]
-        )
-        story.append(Paragraph(f"{label}: {_esc(repo['repo_id'])} ({_esc(repo['branch'])})", h2_s))
-        story.append(Paragraph(
-            f"{repo['analyzed_files']} / {repo['total_files_found']} source files | "
-            f"{repo['total_loc']:,} LOC | {_esc(languages)}",
-            meta_s,
-        ))
-        for title, key in [
-            ("Use case", "real_world_usecase"),
-            ("Architecture", "architecture_overview"),
-        ]:
-            content = rollup.get(key) or rollup.get("core_purpose", "")
-            if content:
-                story.append(Paragraph(f"<b>{title}:</b> {_esc(content)}", body_s))
-        for title, key in [
-            ("Strengths", "notable_strengths"),
-            ("Risks", "technical_gaps_or_risks"),
-        ]:
-            details = rollup.get(key) or []
-            if details:
-                story.append(Paragraph(f"<b>{title}:</b> " + "; ".join(_esc(value) for value in details[:4]), body_s))
-
-    story.append(Paragraph("Judge Details", h2_s))
-    if verdict.get("verdict_rationale"):
-        story.append(Paragraph(_esc(verdict["verdict_rationale"]), body_s))
-    concessions = verdict.get("key_concessions_accepted") or []
-    if concessions:
-        story.append(Paragraph(
-            "<b>Accepted concessions:</b> " + "; ".join(_esc(value) for value in concessions),
-            body_s,
-        ))
-    all_decisive = verdict.get("decisive_evidence") or []
-    if all_decisive:
-        rows: list[list[Any]] = [["Repo", "Citation", "Why it mattered"]]
-        for item in all_decisive[:8]:
-            rows.append([
-                _esc(_winner_label(item.get("repo", ""), repo_a["repo_id"], repo_b["repo_id"])),
-                Paragraph(_esc(item.get("citation", "")), citation_s),
-                Paragraph(_esc(item.get("why_it_mattered", "")), meta_s),
-            ])
-        evidence_table = Table(rows, colWidths=[38 * mm, 52 * mm, 87 * mm], repeatRows=1)
-        evidence_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), SLATE),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8.2),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("BOX", (0, 0), (-1, -1), 0.4, BORDER),
-            ("INNERGRID", (0, 0), (-1, -1), 0.3, BORDER),
-            ("PADDING", (0, 0), (-1, -1), 4),
-        ]))
-        story.append(evidence_table)
-
-    story.append(Paragraph("Full Debate Transcript & Citation Checks", h2_s))
-    total_valid = 0
-    total_invalid = 0
-    for t in turns:
-        vc = t.get("cited_valid", [])
-        ic = t.get("cited_invalid", [])
-        total_valid += len(vc)
-        total_invalid += len(ic)
-        story.append(Paragraph(
-            f"Round {t['round_num']} — {_esc(t['speaker'])} | Topic: {_esc(t['topic'])}",
-            h2_s,
-        ))
-        badge = f"Verified citations ({len(vc)}): {', '.join(vc) or 'none'}"
-        if ic:
-            badge += f"  |  UNVERIFIED ({len(ic)}): {', '.join(ic)}"
-        story.append(Paragraph(f"<font color='#0F766E'>{_esc(badge)}</font>", meta_s))
-        story.append(Paragraph(_esc(t["content"]), body_s))
-
-    story.append(Paragraph("Telemetry & Limitations", h2_s))
-    story.append(Paragraph(
-        f"<b>Model:</b> {_esc(telemetry.get('model_id') or 'configured model')} | "
-        f"<b>Calls:</b> {telemetry.get('total_calls', 0)} | "
-        f"Prompt tokens={telemetry.get('prompt_tokens', 0):,} | "
-        f"Completion tokens={telemetry.get('completion_tokens', 0):,} | "
-        f"Avg latency={telemetry.get('avg_latency_s', 0)}s | "
-        f"Skeletonized files={telemetry.get('files_skeletonized', 0)} | "
-        f"Skipped files={telemetry.get('files_skipped', 0)} | "
-        f"Citation accuracy={total_valid}/{max(total_valid + total_invalid, 1)}",
-        body_s,
-    ))
-
-    limitations = [
-        f"This is an informed first-pass static analysis generated by {_esc(telemetry.get('model_id') or 'the configured model')} over AST summaries — not runtime benchmark truth.",
-        *repo_a.get("caveats", []),
-        *repo_b.get("caveats", []),
-        *(verdict.get("caveats") or []),
+    comparison_rows = [
+        [
+            _paragraph("Comparison", styles["table_header"]),
+            _paragraph(repo_a_id, styles["table_header"]),
+            _paragraph(repo_b_id, styles["table_header"]),
+        ],
+        [
+            _paragraph("Use case", styles["table_body_bold"]),
+            _paragraph(_profile_use_case(_repo_rollup(repo_a)), styles["table_body"]),
+            _paragraph(_profile_use_case(_repo_rollup(repo_b)), styles["table_body"]),
+        ],
+        [
+            _paragraph("Architecture", styles["table_body_bold"]),
+            _paragraph(_profile_architecture(_repo_rollup(repo_a)), styles["table_body"]),
+            _paragraph(_profile_architecture(_repo_rollup(repo_b)), styles["table_body"]),
+        ],
+        [
+            _paragraph("Coverage", styles["table_body_bold"]),
+            _paragraph(_coverage(repo_a), styles["table_body"]),
+            _paragraph(_coverage(repo_b), styles["table_body"]),
+        ],
     ]
-    seen_lim: set[str] = set()
-    lim_lines = []
-    for item in limitations:
-        if item and item not in seen_lim:
-            seen_lim.add(item)
-            lim_lines.append(f"• {_esc(item)}")
-        if len(lim_lines) >= 5:
-            break
-    if lim_lines:
-        lim_box = Table([[Paragraph("<br/>".join(lim_lines), body_s)]], colWidths=[177 * mm])
-        lim_box.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), WARN_BG),
-            ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
-            ("PADDING", (0, 0), (-1, -1), 7),
-        ]))
-        story.append(lim_box)
+    comparison_table = Table(
+        comparison_rows,
+        colWidths=_table_widths(doc, (0.18, 0.41, 0.41)),
+        repeatRows=1,
+    )
+    comparison_table.setStyle(_table_style())
+    comparison_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 1), (-1, -1), LIGHT_BG),
+    ]))
+    story.append(Paragraph("Quick Comparison", styles["h2"]))
+    story.append(comparison_table)
+
+    story.append(Paragraph("Repository Profiles", styles["h1"]))
+    _profile_section(story, "Repo A", repo_a, styles)
+    _profile_section(story, "Repo B", repo_b, styles)
+
+    story.append(Paragraph("Judge Details", styles["h1"]))
+    dimensions = (
+        ("Use case & impact", "usecase_impact", "winner_usecase"),
+        ("Technical implementation", "technical_implementation", "winner_technical"),
+        ("Code quality", "code_quality", "winner_code_quality"),
+        ("Evidence rigor", "evidence_rigor", "winner_evidence_rigor"),
+    )
+    for label, dimension, fallback in dimensions:
+        story.append(_bullet(
+            _score_description(verdict, repo_a_id, repo_b_id, dimension, fallback, label),
+            styles["bullet"],
+            lead=label,
+        ))
+
+    rationale = _paragraphs(verdict.get("verdict_rationale"))
+    for index, paragraph in enumerate(rationale):
+        story.append(_bullet(
+            paragraph,
+            styles["bullet"],
+            lead="Judge rationale" if index == 0 else "Further rationale",
+        ))
+    if not rationale:
+        story.append(_bullet("No rationale was provided by the judge.", styles["bullet"], lead="Judge rationale"))
+
+    concessions = _items(verdict.get("key_concessions_accepted"))
+    if concessions:
+        for item in concessions:
+            story.append(_bullet(item, styles["bullet"], lead="Accepted concession"))
+    else:
+        story.append(_bullet(
+            "No explicit concessions were accepted by the judge.",
+            styles["bullet"],
+            lead="Accepted concessions",
+        ))
 
     def _footer(canvas: Any, doc_obj: Any) -> None:
         canvas.saveState()
-        canvas.setFont("Helvetica", 8)
+        canvas.setFont("Helvetica", 7.5)
         canvas.setFillColor(MUTED)
-        canvas.drawRightString(A4[0] - 16 * mm, 10 * mm, f"RepoDebate AI  |  Page {doc_obj.page}")
+        canvas.drawRightString(A4[0] - 16 * mm, 8 * mm, f"RepoDebate AI  |  Page {doc_obj.page}")
         canvas.restoreState()
 
     doc.build(story, onFirstPage=_footer, onLaterPages=_footer)

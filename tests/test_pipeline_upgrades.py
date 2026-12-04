@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Table
 
 from src.db import LocalDB
-from src.graph import build_debate_graph, finalize_judge_scores
+from src.graph import build_debate_graph, finalize_judge_scores, verify_citations
 from src.ingestor import RepoIngestor
 from src.llm_client import LLMResult, NemotronClient
 from src.parser import CodeParser
@@ -251,6 +252,16 @@ class DownloadTimeoutTests(unittest.TestCase):
 
 
 class JudgeScoringTests(unittest.TestCase):
+    def test_bare_web_domains_are_not_reported_as_invalid_citations(self) -> None:
+        valid, invalid = verify_citations(
+            "Sources: `github.com`, `supabase.co`, `rbi.org.in`, `src/main.py:build`, `missing.py`.",
+            {"src/main.py", "src/main.py:build"},
+            set(),
+        )
+
+        self.assertEqual(valid, ["src/main.py:build"])
+        self.assertEqual(invalid, ["missing.py"])
+
     def test_numeric_scores_override_model_winners_and_ties_are_explicit(self) -> None:
         verdict = finalize_judge_scores({
             "winner_overall": "repo_b",
@@ -321,8 +332,9 @@ class PdfSanitizationTests(unittest.TestCase):
     def test_pdf_text_sanitizer_removes_math_and_markdown_delimiters(self) -> None:
         self.assertEqual(_esc("$cx=4$ and `file.py` and **bold**"), "cx=4 and file.py and bold")
         self.assertEqual(_esc(r"\(x=1\) and $$y=2$$"), "x=1 and y=2")
+        self.assertEqual(_esc("$44/46$"), "44/&#8203;46")
 
-    def test_pdf_uses_dynamic_model_and_wraps_long_citations(self) -> None:
+    def test_pdf_has_executive_sections_without_telemetry_or_truncation(self) -> None:
         long_citation = "nested/" + ("very_long_module_name/" * 12) + "module.py:long_symbol_name"
         repo = {
             "repo_id": "example/repo",
@@ -332,7 +344,14 @@ class PdfSanitizationTests(unittest.TestCase):
             "total_loc": 20,
             "languages": {"python": 20},
             "caveats": [],
-            "rollup": {},
+            "rollup": {
+                "real_world_usecase": "Complete use case description with no truncation.",
+                "target_users": "Analysts and engineers.",
+                "architecture_overview": "A layered application with ingestion, analysis, and reporting modules.",
+                "tech_stack": ["Python", "ReportLab"],
+                "notable_strengths": [f"**Evidence traceability:** Uses `{long_citation}` for its core workflow."],
+                "technical_gaps_or_risks": ["Limited external validation."],
+            },
         }
         verdict = {
             "winner_overall": "tie",
@@ -379,6 +398,9 @@ class PdfSanitizationTests(unittest.TestCase):
 
             generate_pdf_report(output_path, repo, repo_b, [], verdict, telemetry)
             self.assertTrue(output_path.read_bytes().startswith(b"%PDF-"))
+            page_count = len(re.findall(rb"/Type\s*/Page\b", output_path.read_bytes()))
+            self.assertGreater(page_count, 0)
+            self.assertLessEqual(page_count, 4)
 
         def collect_text(flowables: list[object]) -> str:
             text = []
@@ -392,12 +414,36 @@ class PdfSanitizationTests(unittest.TestCase):
             return "\n".join(text)
 
         rendered_text = collect_text(captured["story"])
-        self.assertIn("custom/test-model", rendered_text)
+        readable_text = rendered_text.replace("&#8203;", "")
+        self.assertIn("RepoDebate AI — Executive Report", rendered_text)
+        self.assertIn("Comprehensive Executive Summary", rendered_text)
+        self.assertIn("Quick Comparison", rendered_text)
+        self.assertIn("Repository Profiles", rendered_text)
+        self.assertIn("Judge Details", rendered_text)
+        self.assertNotIn("custom/test-model", rendered_text)
         self.assertIn("TIE", rendered_text)
-        self.assertIn("example/repo", rendered_text)
-        self.assertIn("example/other", rendered_text)
+        self.assertIn("example/repo", readable_text)
+        self.assertIn("example/other", readable_text)
         self.assertNotIn("30B-A3B MoE model", rendered_text)
-        self.assertIn(long_citation, rendered_text)
+        self.assertIn(long_citation, readable_text)
+        self.assertNotIn("$", readable_text)
+        self.assertNotIn("...", readable_text)
+        self.assertNotIn("Evidence highlights", rendered_text)
+        self.assertNotIn("Full Debate Transcript", rendered_text)
+        self.assertNotIn("Telemetry & Limitations", rendered_text)
+
+        tables = [
+            flowable
+            for flowable in captured["story"]
+            if isinstance(flowable, Table)
+        ]
+        self.assertEqual(len(tables), 3)
+        for table in tables:
+            widths = getattr(table, "_colWidths", [])
+            self.assertAlmostEqual(sum(widths), 178 * 72 / 25.4, places=2)
+            for row in getattr(table, "_cellvalues", []):
+                for cell in row:
+                    self.assertIsInstance(cell, Paragraph)
 
 
 if __name__ == "__main__":
