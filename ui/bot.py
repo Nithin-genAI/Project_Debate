@@ -1,69 +1,127 @@
 import asyncio
+import os
 from pathlib import Path
+import re
 import subprocess
+import sys
+from uuid import uuid4
+
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import CommandStart
 from aiogram.types.input_file import FSInputFile
+from dotenv import load_dotenv
 
-# Configuration
-API_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN_HERE"
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "repo_debate.sqlite"
+MAIN_PATH = BASE_DIR / "main.py"
+DATA_DIR = BASE_DIR / "data"
+REPORTS_DIR = BASE_DIR / "reports"
+INVALID_INPUT_REPLY = "I am built for repo debate. Please provide two GitHub repository URLs."
+GITHUB_REPO_URL = re.compile(
+    r"https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?",
+    re.IGNORECASE,
+)
 
-bot = Bot(token=API_TOKEN)
+load_dotenv(BASE_DIR / ".env")
+
 dp = Dispatcher()
 
 
+def parse_github_urls(text: str | None) -> tuple[str, str] | None:
+    if not text:
+        return None
+
+    urls = text.split()
+    if len(urls) != 2 or any(GITHUB_REPO_URL.fullmatch(url) is None for url in urls):
+        return None
+
+    normalized_urls = [
+        re.sub(
+            r"^https?://github\.com",
+            lambda match: match.group().lower(),
+            url,
+            flags=re.IGNORECASE,
+        )
+        for url in urls
+    ]
+    return normalized_urls[0], normalized_urls[1]
+
+
+def run_main(repo_urls: tuple[str, str], output_path: Path) -> subprocess.CompletedProcess[str]:
+    command = [
+        sys.executable,
+        str(MAIN_PATH),
+        *repo_urls,
+        "--output",
+        str(output_path),
+    ]
+    env = os.environ.copy()
+    env.setdefault("DATA_DIR", str(DATA_DIR))
+    env.setdefault("OUTPUT_DIR", str(REPORTS_DIR))
+    return subprocess.run(
+        command,
+        cwd=BASE_DIR,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
 @dp.message(CommandStart())
-async def start_handler(message: types.Message):
+async def start_handler(message: types.Message) -> None:
     await message.reply(
-        "Send me two GitHub repository URLs separated by a space (e.g.,\n"
+        "Send exactly two GitHub repository URLs separated by a space (e.g.,\n"
         "https://github.com/owner1/repo1 https://github.com/owner2/repo2)\n"
         "I will debate them factually and send you the PDF report."
     )
 
 
 @dp.message()
-async def handle_request(message: types.Message):
-    urls = message.text.strip().split()
-    if len(urls) < 2:
-        await message.reply("Please provide exactly two URLs.")
+async def handle_request(message: types.Message, bot: Bot) -> None:
+    repo_urls = parse_github_urls(message.text)
+    if repo_urls is None:
+        await message.reply(INVALID_INPUT_REPLY)
         return
 
-    status = await message.reply("Downloading and analyzing repos... this takes a moment.")
-
-    # Run the CLI command using asyncio to avoid blocking
-    def run_cli():
-        cmd = [
-            "python",
-            str(BASE_DIR / "main.py"),
-            urls[0],
-            urls[1],
-            "--output",
-            str(BASE_DIR / "reports" / f"debate_{message.from_user.id}.pdf"),
-        ]
-        return subprocess.run(cmd, capture_output=True, text=True)
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    output_path = REPORTS_DIR / f"debate_{message.chat.id}_{uuid4().hex}.pdf"
+    await message.reply("Downloading and analyzing repos... this takes a moment.")
 
     loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(None, run_cli)
-
-    if result.returncode != 0:
-        await message.reply(f"Debate failed:\n{result.stderr[-200:]}")
+    try:
+        result = await loop.run_in_executor(None, run_main, repo_urls, output_path)
+    except OSError as exc:
+        await message.reply(f"Could not start the debate process:\n{exc}")
         return
 
-    pdf_path = BASE_DIR / "reports" / f"debate_{message.from_user.id}.pdf"
-    if pdf_path.exists():
+    if result.returncode != 0:
+        error = result.stderr.strip() or result.stdout.strip()
+        if not error:
+            error = f"Debate process exited with status {result.returncode} and no error output."
+        if len(error) > 3500:
+            error = "(last 3500 characters of stderr)\n" + error[-3500:]
+        await message.reply(f"Debate failed:\n{error}")
+        return
+
+    if output_path.exists():
         await bot.send_document(
             chat_id=message.chat.id,
-            document=FSInputFile(pdf_path),
+            document=FSInputFile(output_path),
             caption="Here is your factual debate verdict and scorecard.",
         )
     else:
         await message.reply("Debate finished, but the PDF wasn't generated.")
 
 
-async def main():
-    await dp.start_polling(bot)
+async def main() -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN in the environment or project .env file.")
+
+    bot = Bot(token=token)
+    try:
+        await dp.start_polling(bot, handle_signals=True, close_bot_session=False)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":

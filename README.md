@@ -132,6 +132,20 @@ Show all CLI arguments:
 python main.py --help
 ```
 
+## Telegram bot and Render deployment
+
+The optional Telegram bot is implemented in `ui/bot.py`. It accepts a message only when it contains exactly two GitHub repository URLs and no other text. It runs the CLI with the same Python interpreter and project-root working directory, then sends the generated PDF.
+
+1. Copy `.env.example` to `.env` and set both `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN`.
+2. Install the project dependencies with `python -m pip install -r requirements.txt` (this includes aiogram).
+3. Start the bot from the project directory with:
+
+   ```bash
+   python ui/bot.py
+   ```
+
+For Render, use `python -m pip install -r requirements.txt` as the build command and `python ui/bot.py` as the start command. Set `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN` as Render environment variables; do not commit credentials. Aiogram handles SIGTERM/SIGINT to stop polling, and the bot closes its HTTP session during shutdown.
+
 ## Configuration
 
 Settings are loaded from `.env` (or the process environment). Paths are relative to the current working directory unless absolute paths are provided.
