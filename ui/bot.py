@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 from aiogram import Bot, Dispatcher, types
@@ -24,6 +25,20 @@ GITHUB_REPO_URL = re.compile(
 load_dotenv(BASE_DIR / ".env")
 
 dp = Dispatcher()
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path not in {"/", "/healthz"}:
+            self.send_error(404)
+            return
+
+        body = b"ok\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def parse_github_urls(text: str | None) -> tuple[str, str] | None:
@@ -118,9 +133,15 @@ async def main() -> None:
         raise RuntimeError("Set TELEGRAM_BOT_TOKEN in the environment or project .env file.")
 
     bot = Bot(token=token)
+    port = int(os.getenv("PORT", "10000"))
+    health_server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    health_server_task = asyncio.create_task(asyncio.to_thread(health_server.serve_forever))
     try:
         await dp.start_polling(bot, handle_signals=True, close_bot_session=False)
     finally:
+        await asyncio.to_thread(health_server.shutdown)
+        health_server.server_close()
+        await health_server_task
         await bot.session.close()
 
 

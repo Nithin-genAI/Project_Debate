@@ -149,7 +149,9 @@ The optional Telegram bot is implemented in `ui/bot.py`. It accepts a message on
    python ui/bot.py
    ```
 
-For Render, use `python -m pip install -r requirements.txt` as the build command and `python ui/bot.py` as the start command. Set `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN` as Render environment variables; do not commit credentials. Aiogram handles SIGTERM/SIGINT to stop polling, and the bot closes its HTTP session during shutdown.
+For Render, create a **Web Service** with `python -m pip install -r requirements.txt` as the build command and `python ui/bot.py` as the start command. The bot serves `/` and `/healthz` on `0.0.0.0:$PORT` (Render supplies `PORT`, defaulting to `10000`) while it polls Telegram. Set `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN` as Render environment variables; do not commit credentials. Aiogram handles SIGTERM/SIGINT to stop polling, and the bot closes its HTTP session and health server during shutdown.
+
+Render Free Web Services sleep after 15 minutes without inbound traffic and have an ephemeral filesystem. Because this bot uses Telegram long polling, Telegram updates alone do not send inbound requests to Render to wake it. It may therefore be unavailable while asleep unless an external uptime monitor requests `https://<service>.onrender.com/healthz` periodically. Free instances can also restart at any time, and local SQLite data, repository caches, and saved PDFs do not persist across restarts or spin-downs.
 
 ## Configuration
 
