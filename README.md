@@ -139,9 +139,9 @@ python main.py --help
 
 ## Telegram bot and Render deployment
 
-The optional Telegram bot is implemented in `ui/bot.py`. It accepts a message only when it contains exactly two GitHub repository URLs and no other text. It runs the CLI with the same Python interpreter and project-root working directory, then sends the generated PDF.
+The optional Telegram bot is implemented in `ui/bot.py`. It accepts a message only when it contains exactly two GitHub repository URLs and no other text. It runs the CLI with the same Python interpreter and project-root working directory, then sends the generated PDF. Incoming Telegram updates use a webhook protected by Telegram's secret-token header and the official webhook source networks.
 
-1. Copy `.env.example` to `.env` and set both `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN`.
+1. Copy `.env.example` to `.env` and set `NVIDIA_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_USER_ID`, and `TELEGRAM_WEBHOOK_SECRET`.
 2. Install the project dependencies with `python -m pip install -r requirements.txt` (this includes aiogram).
 3. Start the bot from the project directory with:
 
@@ -149,9 +149,11 @@ The optional Telegram bot is implemented in `ui/bot.py`. It accepts a message on
    python ui/bot.py
    ```
 
-For Render, create a **Web Service** with `python -m pip install -r requirements.txt` as the build command and `python ui/bot.py` as the start command. The bot serves `/` and `/healthz` on `0.0.0.0:$PORT` (Render supplies `PORT`, defaulting to `10000`) while it polls Telegram. Set `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN` as Render environment variables; do not commit credentials. Aiogram handles SIGTERM/SIGINT to stop polling, and the bot closes its HTTP session and health server during shutdown.
+For Render, create a **Web Service** with `python -m pip install -r requirements.txt` as the build command and `python ui/bot.py` as the start command. The bot serves `/` and `/healthz` on `0.0.0.0:$PORT` (Render supplies `PORT`, defaulting to `10000`) and receives Telegram updates at `/telegram/webhook`. Render supplies `RENDER_EXTERNAL_URL`; for local/custom-host deployments, set `WEBHOOK_BASE_URL`. Set the four required values above in Render's environment settings and do not commit credentials. Set the Render health check path to `/healthz`. The aiohttp runner handles process shutdown and the bot session is closed by the webhook handler.
 
-Render Free Web Services sleep after 15 minutes without inbound traffic and have an ephemeral filesystem. Because this bot uses Telegram long polling, Telegram updates alone do not send inbound requests to Render to wake it. It may therefore be unavailable while asleep unless an external uptime monitor requests `https://<service>.onrender.com/healthz` periodically. Free instances can also restart at any time, and local SQLite data, repository caches, and saved PDFs do not persist across restarts or spin-downs.
+The webhook IP filter allows Telegram's documented webhook networks (`149.154.160.0/20` and `91.108.4.0/22`) and validates the `X-Telegram-Bot-Api-Secret-Token` header. Telegram may change these networks, so keep the allowlist current. The audit middleware writes one JSON line per incoming message to stdout with the user ID, input text, and textual bot responses; Render logs may therefore contain repository URLs and bot replies. The in-memory non-admin limit is two non-`/start` messages per process lifetime and resets on restart. Configure `TELEGRAM_ADMIN_USER_ID` with the numeric ID that bypasses this limit.
+
+Render Free Web Services sleep after 15 minutes without inbound traffic and have an ephemeral filesystem. Telegram webhook traffic can wake the service, but a cold start may delay processing. Free instances can restart at any time, and local SQLite data, repository caches, and saved PDFs do not persist across restarts or spin-downs.
 
 ## Configuration
 

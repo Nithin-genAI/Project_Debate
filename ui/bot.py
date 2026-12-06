@@ -3,17 +3,31 @@ import logging
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import CommandStart
 from aiogram.types.input_file import FSInputFile
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from middleware import (  # noqa: E402
+    AuditMiddleware,
+    AuditedBot,
+    InMemoryRateLimitMiddleware,
+    TELEGRAM_WEBHOOK_PATH,
+    telegram_webhook_security,
+    validate_webhook_secret,
+)
+
 MAIN_PATH = BASE_DIR / "main.py"
 DATA_DIR = BASE_DIR / "data"
 REPORTS_DIR = BASE_DIR / "reports"
@@ -24,6 +38,7 @@ GITHUB_REPO_URL = re.compile(
 )
 
 load_dotenv(BASE_DIR / ".env")
+TELEGRAM_ADMIN_USER_ID = os.getenv("TELEGRAM_ADMIN_USER_ID", "").strip()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,20 +47,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 dp = Dispatcher()
-
-
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        if self.path not in {"/", "/healthz"}:
-            self.send_error(404)
-            return
-
-        body = b"ok\n"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+dp.message.outer_middleware(AuditMiddleware())
 
 
 def parse_github_urls(text: str | None) -> tuple[str, str] | None:
@@ -89,8 +91,8 @@ def run_main(repo_urls: tuple[str, str], output_path: Path) -> subprocess.Comple
 
 
 @dp.message(CommandStart())
-async def start_handler(message: types.Message) -> None:
-    await message.reply(
+async def start_handler(message: types.Message) -> types.Message:
+    return await message.reply(
         "Send exactly two GitHub repository URLs separated by a space (e.g.,\n"
         "https://github.com/owner1/repo1 https://github.com/owner2/repo2)\n"
         "I will debate them factually and send you the PDF report."
@@ -98,11 +100,10 @@ async def start_handler(message: types.Message) -> None:
 
 
 @dp.message()
-async def handle_request(message: types.Message, bot: Bot) -> None:
+async def handle_request(message: types.Message, bot: Bot) -> types.Message:
     repo_urls = parse_github_urls(message.text)
     if repo_urls is None:
-        await message.reply(INVALID_INPUT_REPLY)
-        return
+        return await message.reply(INVALID_INPUT_REPLY)
 
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     output_path = REPORTS_DIR / f"debate_{message.chat.id}_{uuid4().hex}.pdf"
@@ -113,8 +114,7 @@ async def handle_request(message: types.Message, bot: Bot) -> None:
         result = await loop.run_in_executor(None, run_main, repo_urls, output_path)
     except OSError as exc:
         logger.exception("Could not start debate subprocess")
-        await message.reply(f"Could not start the debate process:\n{exc}")
-        return
+        return await message.reply(f"Could not start the debate process:\n{exc}")
 
     if result.returncode != 0:
         error = result.stderr.strip() or result.stdout.strip()
@@ -123,8 +123,7 @@ async def handle_request(message: types.Message, bot: Bot) -> None:
         logger.error("Debate subprocess failed (exit %s):\n%s", result.returncode, error[-3500:])
         if len(error) > 3500:
             error = "(last 3500 characters of stderr)\n" + error[-3500:]
-        await message.reply(f"Debate failed:\n{error}")
-        return
+        return await message.reply(f"Debate failed:\n{error}")
 
     if result.stdout.strip():
         logger.info("Debate subprocess output:\n%s", result.stdout[-3500:])
@@ -132,33 +131,90 @@ async def handle_request(message: types.Message, bot: Bot) -> None:
         logger.warning("Debate subprocess stderr:\n%s", result.stderr[-3500:])
 
     if output_path.exists():
-        await bot.send_document(
+        return await bot.send_document(
             chat_id=message.chat.id,
             document=FSInputFile(output_path),
             caption="Here is your factual debate verdict and scorecard.",
         )
-    else:
-        await message.reply("Debate finished, but the PDF wasn't generated.")
+    return await message.reply("Debate finished, but the PDF wasn't generated.")
 
 
-async def main() -> None:
+def create_app(bot: Bot, webhook_secret: str) -> web.Application:
+    app = web.Application(middlewares=[telegram_webhook_security(webhook_secret)])
+
+    async def health(request: web.Request) -> web.Response:
+        if request.path not in {"/", "/healthz"}:
+            raise web.HTTPNotFound()
+        return web.Response(text="ok\n", content_type="text/plain")
+
+    app.router.add_get("/", health)
+    app.router.add_get("/healthz", health)
+    request_handler = SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=webhook_secret,
+        handle_in_background=True,
+    )
+    request_handler.register(app, path=TELEGRAM_WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+    return app
+
+
+async def serve_webhook_app(
+    app: web.Application,
+    bot: Bot,
+    webhook_url: str,
+    webhook_secret: str,
+    port: int,
+) -> None:
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
+    try:
+        await site.start()
+        await bot.set_webhook(
+            url=webhook_url,
+            secret_token=webhook_secret,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
+        logger.info("Telegram webhook registered at %s", webhook_url)
+        logger.info("Serving Telegram webhook on 0.0.0.0:%s", port)
+
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:
+                pass
+        await stop.wait()
+    finally:
+        await runner.cleanup()
+
+
+def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         raise RuntimeError("Set TELEGRAM_BOT_TOKEN in the environment or project .env file.")
 
-    bot = Bot(token=token)
+    if re.fullmatch(r"[0-9]+", TELEGRAM_ADMIN_USER_ID) is None:
+        raise RuntimeError("Set TELEGRAM_ADMIN_USER_ID to your numeric Telegram user ID.")
+
+    webhook_secret = validate_webhook_secret(os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip())
+    webhook_base_url = (
+        os.getenv("WEBHOOK_BASE_URL", "").strip()
+        or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    ).rstrip("/")
+    if not webhook_base_url.startswith("https://"):
+        raise RuntimeError("Set WEBHOOK_BASE_URL or deploy on Render with HTTPS RENDER_EXTERNAL_URL.")
+
+    dp.message.outer_middleware(InMemoryRateLimitMiddleware(admin_user_id=int(TELEGRAM_ADMIN_USER_ID), limit=2))
+    bot = AuditedBot(token=token)
     port = int(os.getenv("PORT", "10000"))
-    health_server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    health_server_task = asyncio.create_task(asyncio.to_thread(health_server.serve_forever))
-    logger.info("Starting Telegram polling and health server on 0.0.0.0:%s", port)
-    try:
-        await dp.start_polling(bot, handle_signals=True, close_bot_session=False)
-    finally:
-        await asyncio.to_thread(health_server.shutdown)
-        health_server.server_close()
-        await health_server_task
-        await bot.session.close()
+    webhook_url = f"{webhook_base_url}{TELEGRAM_WEBHOOK_PATH}"
+    app = create_app(bot, webhook_secret)
+    asyncio.run(serve_webhook_app(app, bot, webhook_url, webhook_secret, port))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
