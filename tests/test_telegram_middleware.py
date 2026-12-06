@@ -39,6 +39,20 @@ class TelegramWebhookSecurityTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(response.status, 204)
 
+    async def test_uses_original_ip_before_render_proxy_ip(self):
+        response = await self.invoke({
+            "X-Forwarded-For": "149.154.160.20, 10.28.242.133",
+            SECRET_HEADER: "valid_secret",
+        })
+        self.assertEqual(response.status, 204)
+
+    async def test_does_not_treat_proxy_chain_suffix_as_client_ip(self):
+        response = await self.invoke({
+            "X-Forwarded-For": "203.0.113.5, 149.154.160.20",
+            SECRET_HEADER: "valid_secret",
+        })
+        self.assertEqual(response.status, 403)
+
     async def test_rejects_non_telegram_ip(self):
         response = await self.invoke({
             "X-Forwarded-For": "203.0.113.5",

@@ -28,7 +28,7 @@ def validate_webhook_secret(secret: str) -> str:
 
 def _client_ip(request: web.Request) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     forwarded_for = request.headers.get("X-Forwarded-For", "")
-    candidate = forwarded_for.split(",")[-1].strip() if forwarded_for else (request.remote or "")
+    candidate = forwarded_for.split(",", 1)[0].strip() if forwarded_for else (request.remote or "")
     try:
         return ipaddress.ip_address(candidate)
     except ValueError:
