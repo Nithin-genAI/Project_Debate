@@ -68,6 +68,10 @@ TEST_FILE_RE = re.compile(
 )
 
 
+class RepositoryNotFoundError(RuntimeError):
+    pass
+
+
 def parse_github_ref(raw: str) -> tuple[str, str, str]:
     cleaned = raw.strip().rstrip("/")
     cleaned = re.sub(r"\.git$", "", cleaned)
@@ -118,6 +122,7 @@ class RepoIngestor:
     def _download_zip_via_curl(self, owner: str, name: str, zip_path: Path) -> str:
         branches = ["main", "master"]
         last_err = ""
+        all_branches_not_found = True
         for branch in branches:
             zip_url = f"https://github.com/{owner}/{name}/archive/refs/heads/{branch}.zip"
             proc = subprocess.run(
@@ -138,8 +143,15 @@ class RepoIngestor:
             if proc.returncode == 0 and zip_path.exists() and zip_path.stat().st_size > 200:
                 return branch
             last_err = proc.stderr.strip() or f"HTTP failure for branch '{branch}'"
+            all_branches_not_found &= bool(
+                re.search(r"returned error:\s*404\b", proc.stderr, re.IGNORECASE)
+            )
             zip_path.unlink(missing_ok=True)
 
+        if all_branches_not_found:
+            raise RepositoryNotFoundError(
+                f"{owner}/{name} was not found or is private, or has neither a main nor master branch."
+            )
         raise RuntimeError(
             f"Failed to download {owner}/{name} via curl (tried main/master): {last_err}"
         )

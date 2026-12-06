@@ -250,7 +250,6 @@ class DownloadTimeoutTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[command.index("--max-time") + 1], "420")
 
-
 class JudgeScoringTests(unittest.TestCase):
     def test_bare_web_domains_are_not_reported_as_invalid_citations(self) -> None:
         valid, invalid = verify_citations(

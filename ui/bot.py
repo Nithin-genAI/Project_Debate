@@ -27,11 +27,14 @@ from middleware import (  # noqa: E402
     telegram_webhook_security,
     validate_webhook_secret,
 )
+from src.ingestor import RepositoryNotFoundError, parse_github_ref  # noqa: E402
 
 MAIN_PATH = BASE_DIR / "main.py"
 DATA_DIR = BASE_DIR / "data"
 REPORTS_DIR = BASE_DIR / "reports"
-INVALID_INPUT_REPLY = "I am built for repo debate. Please provide two GitHub repository URLs."
+INVALID_INPUT_REPLY = "Kiddo, please send two valid GitHub repository URLs."
+SAME_REPO_REPLY = "Kiddo, those links are the same repo. Please send two different GitHub repos."
+REPO_NOT_FOUND_REPLY = "Kiddo, I couldn't access one repo. Check that both URLs are correct and public."
 GITHUB_REPO_URL = re.compile(
     r"https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?",
     re.IGNORECASE,
@@ -93,9 +96,8 @@ def run_main(repo_urls: tuple[str, str], output_path: Path) -> subprocess.Comple
 @dp.message(CommandStart())
 async def start_handler(message: types.Message) -> types.Message:
     return await message.reply(
-        "Send exactly two GitHub repository URLs separated by a space (e.g.,\n"
-        "https://github.com/owner1/repo1 https://github.com/owner2/repo2)\n"
-        "I will debate them factually and send you the PDF report."
+        "Send two different public GitHub repository URLs separated by a space. "
+        "Use actual repository names, not placeholders, and I will send you the PDF report."
     )
 
 
@@ -104,6 +106,11 @@ async def handle_request(message: types.Message, bot: Bot) -> types.Message:
     repo_urls = parse_github_urls(message.text)
     if repo_urls is None:
         return await message.reply(INVALID_INPUT_REPLY)
+
+    repo_a = parse_github_ref(repo_urls[0])
+    repo_b = parse_github_ref(repo_urls[1])
+    if tuple(part.casefold() for part in repo_a[:2]) == tuple(part.casefold() for part in repo_b[:2]):
+        return await message.reply(SAME_REPO_REPLY)
 
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     output_path = REPORTS_DIR / f"debate_{message.chat.id}_{uuid4().hex}.pdf"
@@ -121,6 +128,8 @@ async def handle_request(message: types.Message, bot: Bot) -> types.Message:
         if not error:
             error = f"Debate process exited with status {result.returncode} and no error output."
         logger.error("Debate subprocess failed (exit %s):\n%s", result.returncode, error[-3500:])
+        if f"{RepositoryNotFoundError.__name__}:" in error:
+            return await message.reply(REPO_NOT_FOUND_REPLY)
         if len(error) > 3500:
             error = "(last 3500 characters of stderr)\n" + error[-3500:]
         return await message.reply(f"Debate failed:\n{error}")
