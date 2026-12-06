@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,12 @@ GITHUB_REPO_URL = re.compile(
 )
 
 load_dotenv(BASE_DIR / ".env")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 dp = Dispatcher()
 
@@ -105,6 +112,7 @@ async def handle_request(message: types.Message, bot: Bot) -> None:
     try:
         result = await loop.run_in_executor(None, run_main, repo_urls, output_path)
     except OSError as exc:
+        logger.exception("Could not start debate subprocess")
         await message.reply(f"Could not start the debate process:\n{exc}")
         return
 
@@ -112,10 +120,16 @@ async def handle_request(message: types.Message, bot: Bot) -> None:
         error = result.stderr.strip() or result.stdout.strip()
         if not error:
             error = f"Debate process exited with status {result.returncode} and no error output."
+        logger.error("Debate subprocess failed (exit %s):\n%s", result.returncode, error[-3500:])
         if len(error) > 3500:
             error = "(last 3500 characters of stderr)\n" + error[-3500:]
         await message.reply(f"Debate failed:\n{error}")
         return
+
+    if result.stdout.strip():
+        logger.info("Debate subprocess output:\n%s", result.stdout[-3500:])
+    if result.stderr.strip():
+        logger.warning("Debate subprocess stderr:\n%s", result.stderr[-3500:])
 
     if output_path.exists():
         await bot.send_document(
@@ -136,6 +150,7 @@ async def main() -> None:
     port = int(os.getenv("PORT", "10000"))
     health_server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     health_server_task = asyncio.create_task(asyncio.to_thread(health_server.serve_forever))
+    logger.info("Starting Telegram polling and health server on 0.0.0.0:%s", port)
     try:
         await dp.start_polling(bot, handle_signals=True, close_bot_session=False)
     finally:
